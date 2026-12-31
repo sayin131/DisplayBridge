@@ -72,9 +72,7 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
         wifi.state = UserDefaults.standard.bool(forKey: "wifi") ? .on : .off
         menu.addItem(wifi)
         if wifi.state == .on {
-            let ips = Host.current().addresses.filter { $0.contains(".") && !$0.hasPrefix("127.") }
-            menu.addItem(withTitle: "IP: " + ips.joined(separator: ", "), action: nil, keyEquivalent: "")
-            menu.addItem(withTitle: "Pairing code: " + Server.pairCode, action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "Ready to pair from the Quest", action: nil, keyEquivalent: "")
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -146,6 +144,7 @@ func requestPermissions() {
 switch command {
 case "app":
     requestPermissions()
+    startDiscovery()
     let sessions = (0..<16).map { slot -> Session in
         var config = Config.parse([])
         config.port += UInt16(slot)

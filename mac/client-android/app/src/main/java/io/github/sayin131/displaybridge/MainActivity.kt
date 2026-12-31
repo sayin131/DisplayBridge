@@ -5,7 +5,6 @@ import android.app.ActivityOptions
 import android.app.AlertDialog
 import android.text.InputType
 import android.widget.EditText
-import android.widget.LinearLayout
 import android.content.Intent
 import android.graphics.Rect
 import android.view.View
@@ -92,6 +91,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         this.jpeg = jpeg
         connect()
+        refreshAddress()
         if (!prefs().contains("last")) showConnections()
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
@@ -112,36 +112,67 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun use(entry: String) { prefs().edit().putString("last", entry).apply(); connect() }
 
     private fun showConnections() {
+        Toast.makeText(this, "Looking for computers…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val found = Discovery.find()
+            ui.post { if (!isFinishing && !isDestroyed) listConnections(found) }
+        }.start()
+    }
+
+    private fun listConnections(found: Map<String, String>) {
         val last = prefs().getString("last", "")
         val list = saved()
+        val new = found.keys.filter { name -> list.none { it.split("|")[0] == name } }
         val names = listOf("Wired (USB)" + if (last == "") "  ✓" else "") +
-            list.map { val p = it.split("|"); "${p[0]} - ${p[1]}" + if (it == last) "  ✓" else "" } +
-            listOf("Add computer (Wi-Fi)", "Forget all computers")
+            list.map { val n = it.split("|")[0]; n + (if (n in found) " - online" else " - not found") + if (it == last) "  ✓" else "" } +
+            new.map { "Connect to $it" } +
+            listOf("Search again", "Forget all computers")
         AlertDialog.Builder(this).setTitle("Connect to").setItems(names.toTypedArray()) { _, i ->
             when {
                 i == 0 -> use("")
-                i <= list.size -> use(list[i - 1])
-                i == list.size + 1 -> addComputer()
+                i <= list.size -> {
+                    val (name, ip, key) = list[i - 1].split("|")
+                    save(name, found[name] ?: ip, key)
+                }
+                i <= list.size + new.size -> new[i - list.size - 1].let { pair(it, found.getValue(it)) }
+                i == list.size + new.size + 1 -> showConnections()
                 else -> { prefs().edit().clear().apply(); use("") }
             }
         }.show()
     }
 
-    private fun addComputer() {
-        val fields = listOf("Name", "IP address", "Pairing code").map { EditText(this).apply { hint = it; isSingleLine = true } }
-        fields[1].inputType = InputType.TYPE_CLASS_PHONE
-        fields[2].inputType = InputType.TYPE_CLASS_NUMBER
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fields.forEach { addView(it) } }
-        AlertDialog.Builder(this).setTitle("Add computer").setView(box)
+    private fun save(name: String, ip: String, key: String) {
+        val entry = "$name|$ip|$key"
+        val others = saved().filterNot { it.split("|")[0] == name }
+        prefs().edit().putStringSet("list", (others + entry).toSet()).apply()
+        use(entry)
+    }
+
+    private fun pair(name: String, ip: String) {
+        Thread { Discovery.request(ip) }.start()
+        val field = EditText(this).apply { hint = "Code shown on $name"; inputType = InputType.TYPE_CLASS_NUMBER }
+        AlertDialog.Builder(this).setTitle("Enter the one-time code").setView(field)
             .setPositiveButton("Connect") { _, _ ->
-                val (name, ip, key) = fields.map { it.text.toString().trim().replace("|", "") }
-                if (ip.isNotEmpty()) {
-                    val entry = "${name.ifEmpty { ip }}|$ip|$key"
-                    val others = saved().filterNot { it.split("|")[1] == ip }
-                    prefs().edit().putStringSet("list", (others + entry).toSet()).apply()
-                    use(entry)
-                }
+                val code = field.text.toString().trim()
+                Thread {
+                    val key = Discovery.confirm(ip, code)
+                    ui.post {
+                        if (key != null) save(name, ip, key)
+                        else Toast.makeText(this, "Wrong or expired code", Toast.LENGTH_LONG).show()
+                    }
+                }.start()
             }.setNegativeButton("Cancel", null).show()
+    }
+
+    /** A saved computer may have a new IP address since last time. */
+    private fun refreshAddress() {
+        val last = prefs().getString("last", "")!!
+        if (last == "") return
+        Thread {
+            val (name, ip, key) = last.split("|")
+            val now = Discovery.find()[name]
+            if (now != null && now != ip) ui.post { if (!isDestroyed && prefs().getString("last", "") == last) save(name, now, key) }
+        }.start()
     }
 
     private fun freePort() = (0 until WINDOWS).map { Protocol.DEFAULT_PORT + it }.firstOrNull { it !in openPorts }

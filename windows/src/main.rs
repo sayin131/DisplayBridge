@@ -2,7 +2,7 @@
 mod win;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -170,8 +170,7 @@ fn pair_code() -> io::Result<String> {
     if let Ok(code) = std::fs::read_to_string(&path) {
         if code.len() == 8 { return Ok(code); }
     }
-    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    let code = (10_000_000 + random % 90_000_000).to_string();
+    let code = random(10_000_000).to_string();
     std::fs::write(path, &code)?;
     Ok(code)
 }
@@ -186,6 +185,41 @@ fn authorize(client: &mut TcpStream, code: &str) -> io::Result<bool> {
         && message[..5] == [6, 0, 0, 0, 8] && &message[5..] == code.as_bytes();
     if !ok { thread::sleep(Duration::from_secs(1)); }
     Ok(ok)
+}
+
+fn random(from: u64) -> u64 {
+    from + std::collections::hash_map::RandomState::new().build_hasher().finish() % (from * 9)
+}
+
+/// Answers the Quest's network search and pairing requests (UDP 27180).
+fn discovery(socket: UdpSocket, key: String) {
+    let name = std::env::var("COMPUTERNAME").unwrap_or("Windows PC".into());
+    let (mut code, mut tries) = (String::new(), 0);
+    let mut expires = Instant::now();
+    let mut blocked = Instant::now();
+    let mut buf = [0u8; 256];
+    loop {
+        let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let now = Instant::now();
+        if text == "DB1 FIND" {
+            let _ = socket.send_to(format!("DB1 HERE {name}").as_bytes(), from);
+        } else if text == "DB1 PAIR" && now >= expires && now >= blocked {
+            code = random(100_000).to_string();
+            tries = 0;
+            expires = now + Duration::from_secs(120);
+            println!("\nPairing code: {code} (type it on the Quest, valid 2 minutes)");
+        } else if let Some(entered) = text.strip_prefix("DB1 CODE ") {
+            if now < expires && entered == code {
+                let _ = socket.send_to(format!("DB1 OK {key}").as_bytes(), from);
+                expires = now;
+            } else {
+                tries += 1;
+                if tries >= 3 { expires = now; blocked = now + Duration::from_secs(60); }
+                let _ = socket.send_to(b"DB1 NO", from);
+            }
+        }
+    }
 }
 
 /// Serves one Quest window; asks which screen unless it just dropped and came back.
@@ -222,10 +256,10 @@ fn main() -> io::Result<()> {
         threads.push(thread::spawn(move || listen(window, listener, encoder, code)));
     }
     if wifi {
-        let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let ip = probe.connect("8.8.8.8:80").and_then(|_| probe.local_addr())
-            .map(|a| a.ip().to_string()).unwrap_or("run ipconfig".into());
-        println!("On the Quest, add computer: IP {ip}, pairing code {code}");
+        let socket = UdpSocket::bind("0.0.0.0:27180")?;
+        let key = code.clone();
+        thread::spawn(move || discovery(socket, key));
+        println!("On the Quest, open Connections and pick this computer.");
     }
     println!("Encoder {encoder}. Open DisplayBridge on the headset.");
     for t in threads { let _ = t.join(); }
