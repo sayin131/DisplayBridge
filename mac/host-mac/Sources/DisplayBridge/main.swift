@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -6,7 +7,7 @@ import ScreenCaptureKit
 // displaybridge: run | display | selftest | doctor   (see README / SPEC section 6.1)
 Log.setup()
 let args = Array(CommandLine.arguments.dropFirst())
-let command = args.first ?? "help"
+let command = args.first ?? "app" // no arguments: opened from Finder
 let rest = Array(args.dropFirst())
 
 /// SIGINT/SIGTERM → `cleanup()` then exit 0. Never leaves a ghost display behind.
@@ -25,7 +26,36 @@ func onSignals(_ cleanup: @escaping () -> Void) {
     }
 }
 
+/// Keeps the USB tunnel to the Quest open, including after the cable is replugged.
+func adbReverse() {
+    let paths = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb"]
+    guard let adb = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: adb)
+    p.arguments = ["reverse", "tcp:27183", "tcp:27183"]
+    try? p.run()
+}
+
 switch command {
+case "app":
+    let session = Session(config: Config.parse([]))
+    do { try session.start() } catch { fail("\(error)") }
+    _ = CGRequestScreenCaptureAccess()
+    _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    adbReverse()
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in adbReverse() }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    item.button?.title = "DisplayBridge"
+    let menu = NSMenu()
+    menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    item.menu = menu
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+        session.shutdown()
+    }
+    app.run()
+
 case "run":
     let config = Config.parse(rest)
     Log.info("DisplayBridge host: codec \(config.codec.rawValue), \(config.fps) fps, \(config.bitrateMbps) Mbit/s, hiDPI \(config.hiDPI) scale \(config.scale)")

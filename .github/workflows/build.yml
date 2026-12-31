@@ -31,9 +31,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -C mac/host-mac
-      - run: ditto -c -k --keepParent mac/host-mac/build/DisplayBridge.app DisplayBridge-mac.zip
+      - run: |
+          mkdir dmg
+          cp -R mac/host-mac/build/DisplayBridge.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname DisplayBridge -srcfolder dmg -ov -format UDZO DisplayBridge.dmg
       - uses: actions/upload-artifact@v4
-        with: { name: mac, path: DisplayBridge-mac.zip }
+        with: { name: mac, path: DisplayBridge.dmg }
 
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
