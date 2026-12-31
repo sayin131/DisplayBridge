@@ -160,7 +160,10 @@ case "app":
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    item.button?.title = "DisplayBridge"
+    let icon = NSApp.applicationIconImage.copy() as! NSImage
+    icon.size = NSSize(width: 18, height: 18)
+    item.button?.image = icon
+    item.button?.toolTip = "DisplayBridge"
     let menu = NSMenu()
     let screens = ScreenMenu(sessions)
     for session in sessions { session.onNewWindow = { [unowned session] in screens.ask(session) } }

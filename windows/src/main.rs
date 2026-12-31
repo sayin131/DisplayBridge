@@ -1,5 +1,9 @@
-//! Windows host for DisplayBridge: ffmpeg captures and hardware-encodes, this relays over USB.
+//! Windows host for DisplayBridge: ffmpeg captures and hardware-encodes, this relays to the Quest.
+#![windows_subsystem = "windows"] // no console: it lives in the system tray
+mod tray;
 mod win;
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -9,6 +13,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type Out = Arc<Mutex<TcpStream>>;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+const MAIN: usize = usize::MAX; // "show the main screen"
+static WIFI: AtomicBool = AtomicBool::new(false);
+static FIT: AtomicBool = AtomicBool::new(false);
+static PICK: [AtomicUsize; 16] = [const { AtomicUsize::new(MAIN) }; 16];
+static CLIENTS: Mutex<[Option<TcpStream>; 16]> = Mutex::new([const { None }; 16]);
+
+fn quiet(program: &str) -> Command {
+    let mut c = Command::new(program);
+    c.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
+fn data_file(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(&std::env::var("APPDATA").unwrap_or_default()).join(name)
+}
+
+fn log(line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_file("DisplayBridge.log")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
 
 fn send(out: &Out, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
@@ -21,7 +48,7 @@ fn send(out: &Out, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
 
 fn pick_encoder() -> &'static str {
     ["h264_nvenc", "h264_qsv", "h264_amf"].into_iter().find(|e| {
-        Command::new("ffmpeg")
+        quiet("ffmpeg")
             .args(["-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=640x360", "-frames:v", "1", "-c:v", e, "-f", "null", "-"])
             .status().map(|s| s.success()).unwrap_or(false)
     }).unwrap_or("libx264")
@@ -97,14 +124,15 @@ fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32) -> io::Result<S
         "h264_amf" => &["-usage", "ultralowlatency"],
         _ => &["-preset", "ultrafast", "-tune", "zerolatency"],
     };
-    let mut child = Command::new("ffmpeg")
+    let errors = std::fs::File::create(data_file("DisplayBridge-ffmpeg.log"))?;
+    let mut child = quiet("ffmpeg")
         .args(["-loglevel", "error", "-f", "lavfi", "-i"])
         .arg(format!("ddagrab=output_idx={}:framerate=60", pick.0))
         .arg("-vf").arg(format!("hwdownload,format=bgra,scale={w}:{h},format=nv12"))
         .args(["-c:v", encoder])
         .args(tune)
         .args(["-b:v", "30M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
-        .stdout(Stdio::piped()).spawn()?;
+        .stdout(Stdio::piped()).stderr(errors).spawn()?;
     let video = child.stdout.take().unwrap();
     let out = out.clone();
     let thread = thread::spawn(move || { let _ = relay(video, out, w, h); });
@@ -136,32 +164,59 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
 }
 
 type Choice = (usize, bool); // screen number, resize it to fit
-static PROMPT: Mutex<()> = Mutex::new(()); // one question at a time
 
-fn ask(question: &str) -> io::Result<String> {
-    print!("{question} ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_lowercase())
+fn choice(window: usize) -> Choice {
+    let all = win::monitors();
+    let main = all.iter().position(win::primary).unwrap_or(0);
+    let picked = PICK[window].load(SeqCst);
+    let n = if picked < all.len() { picked } else { main };
+    (n, FIT.load(SeqCst) && n != main)
 }
 
-/// Lists the screens and returns the ffmpeg output index of the chosen one.
-fn choose_screen(window: u16) -> io::Result<Choice> {
-    println!("\nQuest window {}:", window + 1);
-    let all = win::monitors();
-    for (i, m) in all.iter().enumerate() {
-        let [l, t, r, b] = m.rect;
-        println!("  {}) {}x{} at {l},{t}{}", i + 1, r - l, b - t, if win::primary(m) { " (main)" } else { "" });
+/// Makes a window reconnect, so it picks up new settings.
+fn drop_client(window: usize) {
+    if let Some(c) = &CLIENTS.lock().unwrap()[window] { let _ = c.shutdown(std::net::Shutdown::Both); }
+}
+
+fn menu() -> Vec<tray::Item> {
+    use tray::Item::{Action, Separator, Sub};
+    let mut items = Vec::new();
+    let screens = win::monitors();
+    for window in 0..16 {
+        if window > 0 && CLIENTS.lock().unwrap()[window].is_none() { continue; }
+        let current = choice(window).0;
+        let list = screens.iter().enumerate().map(|(i, m)| {
+            let [l, t, r, b] = m.rect;
+            let main = if win::primary(m) { " (main)" } else { "" };
+            Action((1000 + window * 100 + i) as u32, format!("Screen {}: {}x{}{main}", i + 1, r - l, b - t), i == current)
+        }).collect();
+        items.push(Sub(format!("Quest window {}", window + 1), list));
     }
-    let n = loop {
-        match ask("Which screen should the Quest show?")?.parse::<usize>() {
-            Ok(n) if (1..=all.len()).contains(&n) => break n - 1,
-            _ => println!("Type a number from the list."),
+    items.push(Separator);
+    items.push(Action(2, "Fit extra screens to the Quest window".into(), FIT.load(SeqCst)));
+    items.push(Action(1, "Allow Wi-Fi connections".into(), WIFI.load(SeqCst)));
+    items.push(Separator);
+    items.push(Action(3, "Quit DisplayBridge".into(), false));
+    items
+}
+
+fn picked(id: u32) {
+    match id {
+        1 | 2 => {
+            let flag = if id == 1 { &WIFI } else { &FIT };
+            flag.fetch_xor(true, SeqCst);
+            let saved = format!("{} {}", WIFI.load(SeqCst), FIT.load(SeqCst));
+            let _ = std::fs::write(data_file("DisplayBridge.settings"), saved);
+            (0..16).for_each(drop_client);
         }
-    };
-    let fit = !win::primary(&all[n]) && ask("Change its resolution to fit the Quest window? (y/N)")? == "y";
-    Ok((n, fit))
+        3 => std::process::exit(0),
+        id if id >= 1000 => {
+            let (window, screen) = ((id as usize - 1000) / 100, (id as usize - 1000) % 100);
+            PICK[window].store(screen, SeqCst);
+            drop_client(window);
+        }
+        _ => {}
+    }
 }
 
 /// Eight digit pairing code, remembered between runs.
@@ -180,6 +235,7 @@ fn authorize(client: &mut TcpStream, code: &str) -> io::Result<bool> {
     client.set_read_timeout(Some(Duration::from_secs(5)))?; // the app pings every second
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
     if client.peer_addr()?.ip().is_loopback() { return Ok(true); }
+    if !WIFI.load(SeqCst) { return Ok(false); }
     let mut message = [0u8; 13];
     let ok = client.read_exact(&mut message).is_ok()
         && message[..5] == [6, 0, 0, 0, 8] && &message[5..] == code.as_bytes();
@@ -200,6 +256,7 @@ fn discovery(socket: UdpSocket, key: String) {
     let mut buf = [0u8; 256];
     loop {
         let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+        if !WIFI.load(SeqCst) { continue; }
         let text = String::from_utf8_lossy(&buf[..n]);
         let now = Instant::now();
         if text == "DB1 FIND" {
@@ -208,7 +265,8 @@ fn discovery(socket: UdpSocket, key: String) {
             code = random(100_000).to_string();
             tries = 0;
             expires = now + Duration::from_secs(120);
-            println!("\nPairing code: {code} (type it on the Quest, valid 2 minutes)");
+            let text = format!("Pairing code: {code}\n\nType it on the Quest. It works once, for 2 minutes.");
+            thread::spawn(move || tray::message(&text));
         } else if let Some(entered) = text.strip_prefix("DB1 CODE ") {
             if now < expires && entered == code {
                 let _ = socket.send_to(format!("DB1 OK {key}").as_bytes(), from);
@@ -222,46 +280,55 @@ fn discovery(socket: UdpSocket, key: String) {
     }
 }
 
-/// Serves one Quest window; asks which screen unless it just dropped and came back.
-fn listen(window: u16, listener: TcpListener, encoder: &'static str, code: String) {
-    let mut last: Option<(Choice, Instant)> = None;
+/// Serves one Quest window.
+fn listen(window: usize, listener: TcpListener, encoder: &'static str, code: String) {
     for mut client in listener.incoming().flatten() {
         if !authorize(&mut client, &code).unwrap_or(false) { continue; }
-        let pick = match last {
-            Some((pick, left)) if left.elapsed() < Duration::from_secs(10) => pick,
-            _ => {
-                let _one = PROMPT.lock().unwrap();
-                match choose_screen(window) { Ok(pick) => pick, Err(_) => continue }
-            }
-        };
+        CLIENTS.lock().unwrap()[window] = client.try_clone().ok();
         let mut stream = None;
-        if let Err(e) = serve(client, encoder, pick, &mut stream) { eprintln!("window {} disconnected: {e}", window + 1); }
+        if let Err(e) = serve(client, encoder, choice(window), &mut stream) { log(&format!("window {} disconnected: {e}", window + 1)); }
         if let Some(s) = stream { s.stop(); }
-        last = Some((pick, Instant::now()));
+        CLIENTS.lock().unwrap()[window] = None;
     }
 }
 
 fn main() -> io::Result<()> {
     win::init();
-    let encoder = pick_encoder();
-    let wifi = ask("Also allow Wi-Fi connections? (y/N)")? == "y";
-    let code = pair_code()?;
-    let mut threads = Vec::new();
+    let mut listeners = Vec::new();
     for window in 0..16u16 {
-        let port = 27183 + window;
-        let listener = TcpListener::bind((if wifi { "0.0.0.0" } else { "127.0.0.1" }, port))?;
-        let tunnel = format!("tcp:{port}");
-        let _ = Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status();
+        match TcpListener::bind(("0.0.0.0", 27183 + window)) {
+            Ok(l) => listeners.push(l),
+            Err(e) => { tray::message(&format!("Cannot start. Is DisplayBridge already running?\n{e}")); return Ok(()); }
+        }
+    }
+    let saved = std::fs::read_to_string(data_file("DisplayBridge.settings")).unwrap_or_default();
+    let mut flags = saved.split_whitespace();
+    WIFI.store(flags.next() == Some("true"), SeqCst);
+    FIT.store(flags.next() == Some("true"), SeqCst);
+    for tool in ["ffmpeg", "adb"] {
+        if quiet(tool).arg("-version").status().is_err() {
+            thread::spawn(move || tray::message(&format!("{tool} was not found. Install it, add it to PATH and restart DisplayBridge.")));
+        }
+    }
+    let encoder = pick_encoder();
+    log(&format!("started, encoder {encoder}"));
+    let code = pair_code()?;
+    for (window, listener) in listeners.into_iter().enumerate() {
         let code = code.clone();
-        threads.push(thread::spawn(move || listen(window, listener, encoder, code)));
+        thread::spawn(move || listen(window, listener, encoder, code));
     }
-    if wifi {
-        let socket = UdpSocket::bind("0.0.0.0:27180")?;
-        let key = code.clone();
-        thread::spawn(move || discovery(socket, key));
-        println!("On the Quest, open Connections and pick this computer.");
+    match UdpSocket::bind("0.0.0.0:27180") {
+        Ok(socket) => { let key = code.clone(); thread::spawn(move || discovery(socket, key)); }
+        Err(e) => log(&format!("discovery unavailable: {e}")),
     }
-    println!("Encoder {encoder}. Open DisplayBridge on the headset.");
-    for t in threads { let _ = t.join(); }
+    // keeps the USB tunnel open, also after the cable is replugged
+    thread::spawn(|| loop {
+        for port in 27183..27199 {
+            let tunnel = format!("tcp:{port}");
+            if !quiet("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status().map(|s| s.success()).unwrap_or(false) { break; }
+        }
+        thread::sleep(Duration::from_secs(5));
+    });
+    tray::run(menu, picked);
     Ok(())
 }
