@@ -103,6 +103,14 @@ final class Session: ServerDelegate {
 
     // MARK: Session logic (on queue)
 
+    /// An extended display copies the Mac's main screen (1440x900 stays 1440x900, at 2x sharpness).
+    /// Mirroring keeps the Quest window size as its upper limit.
+    private func wanted(_ w: Int, _ h: Int) -> (width: Int, height: Int) {
+        guard mirrorID == 0, CGMainDisplayID() != display.displayID,
+              let m = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return (w, h) }
+        return (m.width * 2, m.height * 2)
+    }
+
     private func hello(_ h: Hello) {
         Log.info("HELLO: protocol \(h.version), \(h.width)x\(h.height) px, \(h.dpi) dpi, max \(h.maxFps) fps, codecs \(h.codecMask & 2 != 0 ? "hevc+" : "")\(h.codecMask & 1 != 0 ? "h264" : "")")
         guard h.version == 1 else {
@@ -114,20 +122,22 @@ final class Session: ServerDelegate {
         codec = (h.codecMask & 2 != 0 && config.codec != .h264) ? .hevc : .h264
         if config.codec == .hevc && h.codecMask & 2 == 0 { Log.info("phone has no HEVC decoder: using h264") }
         fps = min(config.fps, h.maxFps > 0 ? h.maxFps : 60)
+        let want = wanted(h.width, h.height)
         if mirrorID != 0 {
-            phoneSize = (h.width, h.height, h.dpi)
+            phoneSize = (want.width, want.height, h.dpi)
             onMain { display.destroy() }
-        } else if display.displayID != 0 && (h.width, h.height) != (phoneSize.width, phoneSize.height) {
-            phoneSize = (h.width, h.height, h.dpi)
-            guard onMain({ display.resize(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("resize failed") }
+        } else if display.displayID != 0 && (want.width, want.height) != (phoneSize.width, phoneSize.height) {
+            phoneSize = (want.width, want.height, h.dpi)
+            guard onMain({ display.resize(widthPx: want.width, heightPx: want.height, dpi: h.dpi) }) else { return fatal("resize failed") }
         } else if display.displayID == 0 {
-            phoneSize = (h.width, h.height, h.dpi)
-            guard onMain({ display.create(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("cannot create virtual display") }
+            phoneSize = (want.width, want.height, h.dpi)
+            guard onMain({ display.create(widthPx: want.width, heightPx: want.height, dpi: h.dpi) }) else { return fatal("cannot create virtual display") }
         }
         startStream()
     }
 
-    private func resize(_ w: Int, _ h: Int, _ dpi: Int) {
+    private func resize(_ windowW: Int, _ windowH: Int, _ dpi: Int) {
+        let (w, h) = wanted(windowW, windowH)
         guard connected, (w, h) != (phoneSize.width, phoneSize.height) else { return }
         Log.info("RESIZE: \(w)x\(h) px, \(dpi) dpi")
         stopStream()

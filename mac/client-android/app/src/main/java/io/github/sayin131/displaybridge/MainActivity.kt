@@ -104,7 +104,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (started) connection.stop()
         started = false
         val d = resources.displayMetrics.density
-        val bounds = Rect(0, 0, (1280 * d).toInt(), (720 * d).toInt())
+        val (sw, sh) = streamSize // shape of the computer's screen, 16:9 until connected
+        val height = if (sw > 0) 1280f * sh / sw else 720f
+        val bounds = Rect(0, 0, (1280 * d).toInt(), (height * d).toInt())
         open(port, ActivityOptions.makeBasic().setLaunchBounds(bounds))
         finishAndRemoveTask()
     }

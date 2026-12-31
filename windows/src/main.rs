@@ -78,7 +78,13 @@ impl Stream {
 
 fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<Stream> {
     let monitor = win::selected().ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
-    if RESIZE.load(Ordering::Relaxed) { win::resize(&monitor, w, h); }
+    if RESIZE.load(Ordering::Relaxed) {
+        // copy the main screen's resolution; fall back to the Quest window size
+        let (mw, mh) = win::monitors().iter().find(|m| win::primary(m))
+            .map(|m| ((m.rect[2] - m.rect[0]) as u32, (m.rect[3] - m.rect[1]) as u32))
+            .unwrap_or((w, h));
+        win::resize(&monitor, mw, mh);
+    }
     thread::sleep(Duration::from_millis(500));
     let r = win::selected().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
     let (w, h) = ((r[2] - r[0]) as u16, (r[3] - r[1]) as u16);
@@ -150,7 +156,7 @@ fn choose_screen() -> io::Result<String> {
     };
     win::SELECTED.store(n, Ordering::Relaxed);
     if !win::primary(&all[n]) {
-        let yes = ask("Change its resolution to match the Quest window? (y/N)")? == "y";
+        let yes = ask("Change its resolution to match your main screen? (y/N)")? == "y";
         RESIZE.store(yes, Ordering::Relaxed);
     }
     Ok(n.to_string())
