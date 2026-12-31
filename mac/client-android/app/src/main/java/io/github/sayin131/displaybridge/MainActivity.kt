@@ -86,7 +86,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             menu.add("Reset window size").setOnMenuItemClickListener { resetSize(); true }
             menu.add("New window").setOnMenuItemClickListener {
                 val free = freePort()
-                if (free == null) Toast.makeText(context, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
+                if (free == null) Toast.makeText(this@MainActivity, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
                 else open(free, null)
                 true
             }
