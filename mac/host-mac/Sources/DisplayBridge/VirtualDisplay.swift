@@ -21,6 +21,8 @@ final class VirtualDisplay {
     let scale: Double
     private(set) var displayID: CGDirectDisplayID = 0
 
+    var slot: UInt32 = 0 // each Quest window needs its own display serial
+
     init(name: String, hiDPI: Bool, scale: Double) {
         self.name = name
         self.hiDPI = hiDPI
@@ -46,7 +48,7 @@ final class VirtualDisplay {
         d.sizeInMillimeters = CGSize(width: Double(widthPx) * mmPerPx, height: Double(heightPx) * mmPerPx)
         d.vendorID = Self.vendorID
         d.productID = Self.productID
-        d.serialNum = Self.serialNum
+        d.serialNum = Self.serialNum + slot
         d.terminationHandler = { _, _ in Log.info("virtual display terminated by the system") }
 
         guard let vd = CGVirtualDisplay(descriptor: d) else {

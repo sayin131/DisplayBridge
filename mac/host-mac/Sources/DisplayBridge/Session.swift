@@ -19,28 +19,33 @@ final class Session: ServerDelegate {
     private var removal: DispatchWorkItem?
     private var connected = false
 
-    init(config: Config) {
+    private let key: String
+
+    init(config: Config, slot: Int = 0) {
+        key = slot == 0 ? "screen" : "screen\(slot)"
         self.config = config
         server = Server(port: config.port)
         display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
         injector = config.input ? InputInjector() : nil
         if !config.input { Log.info("touch input disabled (--no-input)") }
         server.delegate = self
+        display.slot = UInt32(slot)
     }
 
     func start() throws { try server.start() }
 
     /// Screen picked in the menu to mirror; 0 means a new extended display.
     private var mirrorID: CGDirectDisplayID {
-        let id = CGDirectDisplayID(UserDefaults.standard.integer(forKey: "screen"))
+        let id = CGDirectDisplayID(UserDefaults.standard.integer(forKey: key))
         return id != 0 && CGDisplayIsOnline(id) != 0 ? id : 0
     }
     private var activeID: CGDirectDisplayID { mirrorID != 0 ? mirrorID : display.displayID }
+    var choice: Int { UserDefaults.standard.integer(forKey: key) }
     var virtualID: CGDirectDisplayID { display.displayID }
 
     /// The Quest app reconnects by itself and picks up the new choice.
     func select(_ id: CGDirectDisplayID) {
-        UserDefaults.standard.set(Int(id), forKey: "screen")
+        UserDefaults.standard.set(Int(id), forKey: key)
         queue.async { [self] in if connected { server.dropClient() } }
     }
 

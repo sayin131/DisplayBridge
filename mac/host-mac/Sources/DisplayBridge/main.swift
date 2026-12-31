@@ -26,62 +26,79 @@ func onSignals(_ cleanup: @escaping () -> Void) {
     }
 }
 
-/// Rebuilds the screen list each time the menu opens.
+/// One submenu per Quest window, rebuilt each time the menu opens.
 final class ScreenMenu: NSObject, NSMenuDelegate {
-    let session: Session
-    init(_ session: Session) { self.session = session }
+    let sessions: [Session]
+    init(_ sessions: [Session]) { self.sessions = sessions }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let current = UserDefaults.standard.integer(forKey: "screen")
-        func add(_ title: String, _ id: Int) {
-            let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = id
-            item.state = id == current ? .on : .off
-            menu.addItem(item)
-        }
-        add("New extended display", 0)
-        for screen in NSScreen.screens {
-            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  n.uint32Value != session.virtualID else { continue }
-            add("Mirror \(screen.localizedName)", n.intValue)
+        let ours = sessions.map { $0.virtualID }
+        for (slot, session) in sessions.enumerated() {
+            let sub = NSMenu()
+            func add(_ title: String, _ id: Int) {
+                let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = id
+                item.representedObject = session
+                item.state = id == session.choice ? .on : .off
+                sub.addItem(item)
+            }
+            add("New extended display", 0)
+            for screen in NSScreen.screens {
+                guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                      !ours.contains(n.uint32Value) else { continue }
+                add("Mirror \(screen.localizedName)", n.intValue)
+            }
+            let parent = NSMenuItem(title: "Quest window \(slot + 1)", action: nil, keyEquivalent: "")
+            parent.submenu = sub
+            menu.addItem(parent)
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
-    @objc func pick(_ item: NSMenuItem) { session.select(CGDirectDisplayID(item.tag)) }
+    @objc func pick(_ item: NSMenuItem) {
+        (item.representedObject as? Session)?.select(CGDirectDisplayID(item.tag))
+    }
 }
 
 /// Keeps the USB tunnel to the Quest open, including after the cable is replugged.
-func adbReverse() {
+func adbReverse(_ port: Int) {
     let paths = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb"]
     guard let adb = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: adb)
-    p.arguments = ["reverse", "tcp:27183", "tcp:27183"]
+    p.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
     try? p.run()
 }
 
 switch command {
 case "app":
-    let session = Session(config: Config.parse([]))
-    do { try session.start() } catch { fail("\(error)") }
+    let sessions = (0..<3).map { slot -> Session in
+        var config = Config.parse([])
+        config.port += UInt16(slot)
+        if slot > 0 { config.name += " \(slot + 1)" }
+        return Session(config: config, slot: slot)
+    }
+    for session in sessions {
+        do { try session.start() } catch { fail("\(error)") }
+    }
     _ = CGRequestScreenCaptureAccess()
     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    adbReverse()
-    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in adbReverse() }
+    let tunnels = { (27183...27185).forEach { adbReverse($0) } }
+    tunnels()
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in tunnels() }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     item.button?.title = "DisplayBridge"
     let menu = NSMenu()
-    let screens = ScreenMenu(session)
+    let screens = ScreenMenu(sessions)
     menu.delegate = screens
     item.menu = menu
     _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
-        session.shutdown()
+        sessions.forEach { $0.shutdown() }
     }
     app.run()
 

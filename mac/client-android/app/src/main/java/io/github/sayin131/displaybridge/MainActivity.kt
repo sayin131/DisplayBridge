@@ -1,6 +1,13 @@
 package io.github.sayin131.displaybridge
 
 import android.app.Activity
+import android.app.ActivityOptions
+import android.content.Intent
+import android.graphics.Rect
+import android.view.View
+import android.widget.PopupMenu
+import android.widget.TextView
+import android.widget.Toast
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -30,6 +37,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var started = false
     private var sentSize = 0 to 0
     private var streamSize = 0 to 0
+    private var port = 0
+
+    private companion object {
+        const val WINDOWS = 3
+        val openPorts = mutableListOf<Int>()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,14 +59,54 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.addView(view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         val jpeg = ImageView(this) // Windows frames; empty when on a Mac
         root.addView(jpeg, FrameLayout.LayoutParams(-1, -1))
+        val menu = TextView(this).apply {
+            text = "☰"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x66000000)
+            setPadding(28, 4, 28, 4)
+            setOnClickListener { showMenu(it) }
+        }
+        root.addView(menu, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         setContentView(root)
         view.holder.addCallback(this)
 
-        val port = intent.getIntExtra("port", Protocol.DEFAULT_PORT)
+        port = intent.getIntExtra("port", 0).takeIf { it != 0 } ?: freePort() ?: Protocol.DEFAULT_PORT
+        openPorts.add(port)
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         connection = Connection(port, decoder, ::screenInfo, { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
+    }
+
+    private fun freePort() = (0 until WINDOWS).map { Protocol.DEFAULT_PORT + it }.firstOrNull { it !in openPorts }
+
+    private fun showMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add("Reset window size").setOnMenuItemClickListener { resetSize(); true }
+            menu.add("New window").setOnMenuItemClickListener {
+                val free = freePort()
+                if (free == null) Toast.makeText(context, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
+                else open(free, null)
+                true
+            }
+        }.show()
+    }
+
+    private fun open(newPort: Int, options: ActivityOptions?) {
+        val next = Intent(this, MainActivity::class.java).putExtra("port", newPort)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+        startActivity(next, options?.toBundle())
+    }
+
+    /** Android apps can't resize their own window, so reopen it at the starting size. */
+    private fun resetSize() {
+        if (started) connection.stop()
+        started = false
+        val d = resources.displayMetrics.density
+        val bounds = Rect(0, 0, (1280 * d).toInt(), (720 * d).toInt())
+        open(port, ActivityOptions.makeBasic().setLaunchBounds(bounds))
+        finishAndRemoveTask()
     }
 
     override fun onResume() {
@@ -67,6 +120,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         if (started) connection.stop()
+        openPorts.remove(Integer.valueOf(port))
         decoder.setSurface(null)
     }
 

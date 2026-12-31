@@ -160,8 +160,18 @@ fn main() -> io::Result<()> {
     win::init();
     let index = choose_screen()?;
     let encoder = pick_encoder();
-    let listener = TcpListener::bind("127.0.0.1:27183")?;
-    if !Command::new("adb").args(["reverse", "tcp:27183", "tcp:27183"]).status()?.success() {
+    let window = loop {
+        match ask("Which Quest window is this for? (1-3, Enter = 1)")?.as_str() {
+            "" | "1" => break 0u16,
+            "2" => break 1,
+            "3" => break 2,
+            _ => println!("Type 1, 2 or 3."),
+        }
+    };
+    let port = 27183 + window;
+    let tunnel = format!("tcp:{port}");
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    if !Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status()?.success() {
         eprintln!("adb reverse failed: plug in the Quest, allow USB debugging, then restart");
     }
     println!("Encoder {encoder}. Open DisplayBridge on the headset.");
