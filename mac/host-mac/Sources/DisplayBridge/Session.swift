@@ -30,6 +30,20 @@ final class Session: ServerDelegate {
 
     func start() throws { try server.start() }
 
+    /// Screen picked in the menu to mirror; 0 means a new extended display.
+    private var mirrorID: CGDirectDisplayID {
+        let id = CGDirectDisplayID(UserDefaults.standard.integer(forKey: "screen"))
+        return id != 0 && CGDisplayIsOnline(id) != 0 ? id : 0
+    }
+    private var activeID: CGDirectDisplayID { mirrorID != 0 ? mirrorID : display.displayID }
+    var virtualID: CGDirectDisplayID { display.displayID }
+
+    /// The Quest app reconnects by itself and picks up the new choice.
+    func select(_ id: CGDirectDisplayID) {
+        UserDefaults.standard.set(Int(id), forKey: "screen")
+        queue.async { [self] in if connected { server.dropClient() } }
+    }
+
     /// Ctrl+C / SIGTERM: tell the phone, stop everything, remove the display.
     /// Never blocks for long: waits at most 2 s for the stream to stop, then removes the display anyway.
     func shutdown() {
@@ -69,7 +83,7 @@ final class Session: ServerDelegate {
 
     func received(_ message: Incoming) {
         switch message {
-        case .touch(let t): if display.displayID != 0 { injector?.handle(t, displayID: display.displayID) }
+        case .touch(let t): if activeID != 0 { injector?.handle(t, displayID: activeID) }
         case .ping(let t): server.send(pongMessage(t))
         case .keyframeRequest:
             queue.async { [self] in
@@ -95,7 +109,10 @@ final class Session: ServerDelegate {
         codec = (h.codecMask & 2 != 0 && config.codec != .h264) ? .hevc : .h264
         if config.codec == .hevc && h.codecMask & 2 == 0 { Log.info("phone has no HEVC decoder: using h264") }
         fps = min(config.fps, h.maxFps > 0 ? h.maxFps : 60)
-        if display.displayID != 0 && (h.width, h.height) != (phoneSize.width, phoneSize.height) {
+        if mirrorID != 0 {
+            phoneSize = (h.width, h.height, h.dpi)
+            onMain { display.destroy() }
+        } else if display.displayID != 0 && (h.width, h.height) != (phoneSize.width, phoneSize.height) {
             phoneSize = (h.width, h.height, h.dpi)
             guard onMain({ display.resize(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("resize failed") }
         } else if display.displayID == 0 {
@@ -110,7 +127,7 @@ final class Session: ServerDelegate {
         Log.info("RESIZE: \(w)x\(h) px, \(dpi) dpi")
         stopStream()
         phoneSize = (w, h, dpi)
-        guard onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi) }) else { return fatal("resize failed") }
+        guard mirrorID != 0 || onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi) }) else { return fatal("resize failed") }
         startStream()
     }
 
@@ -127,7 +144,14 @@ final class Session: ServerDelegate {
             onMain { display.destroy() }
             exit(1)
         }
-        let w = phoneSize.width & ~1, h = phoneSize.height & ~1 // encoders want even sizes
+        var size = (Double(phoneSize.width), Double(phoneSize.height))
+        if mirrorID != 0, let m = CGDisplayCopyDisplayMode(mirrorID) {
+            // keep the mirrored screen's shape, no larger than the Quest window needs
+            let pw = Double(m.pixelWidth), ph = Double(m.pixelHeight)
+            let s = min(1, size.0 / pw, size.1 / ph)
+            size = (pw * s, ph * s)
+        }
+        let w = Int(size.0) & ~1, h = Int(size.1) & ~1 // encoders want even sizes
         guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: config.bitrateMbps) else {
             return fatal("cannot create \(codec.rawValue) encoder")
         }
@@ -150,7 +174,7 @@ final class Session: ServerDelegate {
         }
         encoder = enc
         capturer.onFrame = { [weak enc] pb, pts in enc?.encode(pb, pts: pts) }
-        let displayID = display.displayID
+        let displayID = activeID
         let ok = blocking { [capturer, fps] in try await capturer.start(displayID: displayID, width: w, height: h, fps: fps) }
         if !ok {
             Log.error("capture failed. Is Screen Recording granted to DisplayBridge.app? (System Settings → Privacy & Security)")

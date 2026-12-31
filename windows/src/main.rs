@@ -3,6 +3,7 @@ mod win;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -76,10 +77,10 @@ impl Stream {
 }
 
 fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<Stream> {
-    let monitor = win::second_monitor().ok_or_else(|| io::Error::other("no second monitor: is the virtual display on?"))?;
-    win::resize(&monitor, w, h);
+    let monitor = win::selected().ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
+    if RESIZE.load(Ordering::Relaxed) { win::resize(&monitor, w, h); }
     thread::sleep(Duration::from_millis(500));
-    let r = win::second_monitor().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
+    let r = win::selected().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
     let (w, h) = ((r[2] - r[0]) as u16, (r[3] - r[1]) as u16);
     let tune: &[&str] = match encoder {
         "h264_nvenc" => &["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0"],
@@ -124,9 +125,40 @@ fn serve(mut input: TcpStream, encoder: &str, index: &str, stream: &mut Option<S
     }
 }
 
+static RESIZE: AtomicBool = AtomicBool::new(false);
+
+fn ask(question: &str) -> io::Result<String> {
+    print!("{question} ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_lowercase())
+}
+
+/// Lists the screens and returns the ffmpeg output index of the chosen one.
+fn choose_screen() -> io::Result<String> {
+    let all = win::monitors();
+    for (i, m) in all.iter().enumerate() {
+        let [l, t, r, b] = m.rect;
+        println!("  {}) {}x{} at {l},{t}{}", i + 1, r - l, b - t, if win::primary(m) { " (main)" } else { "" });
+    }
+    let n = loop {
+        match ask("Which screen should the Quest show?")?.parse::<usize>() {
+            Ok(n) if (1..=all.len()).contains(&n) => break n - 1,
+            _ => println!("Type a number from the list."),
+        }
+    };
+    win::SELECTED.store(n, Ordering::Relaxed);
+    if !win::primary(&all[n]) {
+        let yes = ask("Change its resolution to match the Quest window? (y/N)")? == "y";
+        RESIZE.store(yes, Ordering::Relaxed);
+    }
+    Ok(n.to_string())
+}
+
 fn main() -> io::Result<()> {
     win::init();
-    let index = std::env::args().nth(1).unwrap_or_else(|| "1".into());
+    let index = choose_screen()?;
     let encoder = pick_encoder();
     let listener = TcpListener::bind("127.0.0.1:27183")?;
     if !Command::new("adb").args(["reverse", "tcp:27183", "tcp:27183"]).status()?.success() {

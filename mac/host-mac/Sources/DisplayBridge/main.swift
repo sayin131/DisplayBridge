@@ -26,6 +26,34 @@ func onSignals(_ cleanup: @escaping () -> Void) {
     }
 }
 
+/// Rebuilds the screen list each time the menu opens.
+final class ScreenMenu: NSObject, NSMenuDelegate {
+    let session: Session
+    init(_ session: Session) { self.session = session }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let current = UserDefaults.standard.integer(forKey: "screen")
+        func add(_ title: String, _ id: Int) {
+            let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = id
+            item.state = id == current ? .on : .off
+            menu.addItem(item)
+        }
+        add("New extended display", 0)
+        for screen in NSScreen.screens {
+            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  n.uint32Value != session.virtualID else { continue }
+            add("Mirror \(screen.localizedName)", n.intValue)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc func pick(_ item: NSMenuItem) { session.select(CGDirectDisplayID(item.tag)) }
+}
+
 /// Keeps the USB tunnel to the Quest open, including after the cable is replugged.
 func adbReverse() {
     let paths = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb"]
@@ -49,7 +77,8 @@ case "app":
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     item.button?.title = "DisplayBridge"
     let menu = NSMenu()
-    menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    let screens = ScreenMenu(session)
+    menu.delegate = screens
     item.menu = menu
     _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
         session.shutdown()

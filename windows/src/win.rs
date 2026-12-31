@@ -1,4 +1,6 @@
 //! Minimal user32 bindings: find the virtual monitor, resize it, move the mouse.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Monitor { size: u32, pub rect: [i32; 4], work: [i32; 4], flags: u32, name: [u16; 32] }
@@ -18,20 +20,25 @@ extern "system" {
 unsafe extern "system" fn visit(m: isize, _: isize, _: *const i32, out: isize) -> i32 {
     let mut i: Monitor = std::mem::zeroed();
     i.size = std::mem::size_of::<Monitor>() as u32;
-    if GetMonitorInfoW(m, &mut i) != 0 && i.flags & 1 == 0 {
-        *(out as *mut Option<Monitor>) = Some(i);
+    if GetMonitorInfoW(m, &mut i) != 0 {
+        (*(out as *mut Vec<Monitor>)).push(i);
     }
     1
 }
 
 pub fn init() { unsafe { SetProcessDpiAwarenessContext(-4); } }
 
-/// First non-primary monitor (the virtual display).
-pub fn second_monitor() -> Option<Monitor> {
-    let mut found: Option<Monitor> = None;
+/// All monitors, ordered by device name (DISPLAY1, DISPLAY2, ...).
+pub fn monitors() -> Vec<Monitor> {
+    let mut found: Vec<Monitor> = Vec::new();
     unsafe { EnumDisplayMonitors(0, std::ptr::null(), visit, &mut found as *mut _ as isize) };
+    found.sort_by_key(|m| (m.name.iter().position(|&c| c == 0), m.name));
     found
 }
+
+pub static SELECTED: AtomicUsize = AtomicUsize::new(0);
+pub fn selected() -> Option<Monitor> { monitors().get(SELECTED.load(Ordering::Relaxed)).copied() }
+pub fn primary(m: &Monitor) -> bool { m.flags & 1 != 0 }
 
 /// Switches to the supported mode closest in shape, then size. DEVMODEW is 55 u32s.
 pub fn resize(m: &Monitor, w: u32, h: u32) {
@@ -51,7 +58,7 @@ pub fn resize(m: &Monitor, w: u32, h: u32) {
 }
 
 pub fn mouse(action: u8, x: u16, y: u16) {
-    let Some(m) = second_monitor() else { return };
+    let Some(m) = selected() else { return };
     let [l, t, r, b] = m.rect;
     unsafe {
         SetCursorPos(l + (x as i64 * (r - l - 1) as i64 / 65535) as i32,
