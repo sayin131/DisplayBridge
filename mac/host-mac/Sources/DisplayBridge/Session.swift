@@ -1,0 +1,189 @@
+import CoreGraphics
+import CoreMedia
+import Foundation
+
+/// Ties it together for `displaybridge run`: phone connects → display + capture + encoder start;
+/// RESIZE → reconfigure; disconnect → stop streaming, keep the display 10 s for a reconnect.
+/// All state changes happen on `queue`.
+final class Session: ServerDelegate {
+    private let config: Config
+    private let server: Server
+    private let display: VirtualDisplay
+    private let capturer = Capturer()
+    private let injector: InputInjector?
+    private let queue = DispatchQueue(label: "displaybridge.session")
+    private var encoder: Encoder?
+    private var codec = Codec.h264
+    private var phoneSize = (width: 0, height: 0, dpi: 0)
+    private var fps = 60
+    private var removal: DispatchWorkItem?
+    private var connected = false
+
+    init(config: Config) {
+        self.config = config
+        server = Server(port: config.port)
+        display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
+        injector = config.input ? InputInjector() : nil
+        if !config.input { Log.info("touch input disabled (--no-input)") }
+        server.delegate = self
+    }
+
+    func start() throws { try server.start() }
+
+    /// Ctrl+C / SIGTERM: tell the phone, stop everything, remove the display.
+    /// Never blocks for long: waits at most 2 s for the stream to stop, then removes the display anyway.
+    func shutdown() {
+        if server.hasClient { server.send(encodeMessage(.bye)) }
+        let done = DispatchSemaphore(value: 0)
+        queue.async { [self] in stopStream(); done.signal() }
+        _ = done.wait(timeout: .now() + 2)
+        let flushed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { [server] in server.flush(); flushed.signal() }
+        _ = flushed.wait(timeout: .now() + 1)
+        onMain { display.destroy() }
+    }
+
+    // MARK: ServerDelegate (called on the reader thread)
+
+    func clientConnected() {
+        queue.async { [self] in
+            connected = true
+            removal?.cancel()
+            removal = nil
+        }
+    }
+
+    func clientDisconnected() {
+        queue.async { [self] in
+            connected = false
+            stopStream()
+            let work = DispatchWorkItem { [self] in
+                guard !connected else { return }
+                Log.info("no reconnect within \(Int(Config.reconnectGraceSeconds)) s: removing display")
+                onMain { display.destroy() }
+            }
+            removal = work
+            queue.asyncAfter(deadline: .now() + Config.reconnectGraceSeconds, execute: work)
+        }
+    }
+
+    func received(_ message: Incoming) {
+        switch message {
+        case .touch(let t): if display.displayID != 0 { injector?.handle(t, displayID: display.displayID) }
+        case .ping(let t): server.send(pongMessage(t))
+        case .keyframeRequest:
+            queue.async { [self] in
+                Log.info("keyframe requested by phone")
+                encoder?.requestKeyframe()
+                capturer.redeliverLast()
+            }
+        case .hello(let h): queue.async { [self] in hello(h) }
+        case .resize(let w, let h, let dpi): queue.async { [self] in resize(w, h, dpi) }
+        }
+    }
+
+    // MARK: Session logic (on queue)
+
+    private func hello(_ h: Hello) {
+        Log.info("HELLO: protocol \(h.version), \(h.width)x\(h.height) px, \(h.dpi) dpi, max \(h.maxFps) fps, codecs \(h.codecMask & 2 != 0 ? "hevc+" : "")\(h.codecMask & 1 != 0 ? "h264" : "")")
+        guard h.version == 1 else {
+            Log.error("unsupported protocol version \(h.version); sending BYE")
+            server.send(encodeMessage(.bye))
+            server.dropClient()
+            return
+        }
+        codec = (h.codecMask & 2 != 0 && config.codec != .h264) ? .hevc : .h264
+        if config.codec == .hevc && h.codecMask & 2 == 0 { Log.info("phone has no HEVC decoder: using h264") }
+        fps = min(config.fps, h.maxFps > 0 ? h.maxFps : 60)
+        if display.displayID != 0 && (h.width, h.height) != (phoneSize.width, phoneSize.height) {
+            phoneSize = (h.width, h.height, h.dpi)
+            guard onMain({ display.resize(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("resize failed") }
+        } else if display.displayID == 0 {
+            phoneSize = (h.width, h.height, h.dpi)
+            guard onMain({ display.create(widthPx: h.width, heightPx: h.height, dpi: h.dpi) }) else { return fatal("cannot create virtual display") }
+        }
+        startStream()
+    }
+
+    private func resize(_ w: Int, _ h: Int, _ dpi: Int) {
+        guard connected, (w, h) != (phoneSize.width, phoneSize.height) else { return }
+        Log.info("RESIZE: \(w)x\(h) px, \(dpi) dpi")
+        stopStream()
+        phoneSize = (w, h, dpi)
+        guard onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi) }) else { return fatal("resize failed") }
+        startStream()
+    }
+
+    private func startStream() {
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess() // shows the macOS prompt / adds DisplayBridge to the list
+            Log.error("""
+                Screen Recording is not granted to DisplayBridge.app.
+                  System Settings → Privacy & Security → Screen & System Audio Recording → turn on DisplayBridge,
+                  then start again (macOS only applies it to a fresh launch).
+                """)
+            server.send(encodeMessage(.bye))
+            server.flush()
+            onMain { display.destroy() }
+            exit(1)
+        }
+        let w = phoneSize.width & ~1, h = phoneSize.height & ~1 // encoders want even sizes
+        guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: config.bitrateMbps) else {
+            return fatal("cannot create \(codec.rawValue) encoder")
+        }
+        let hevc = codec == .hevc, codec = codec
+        var lastConfig: Data? // per stream: a new stream always re-sends CONFIG
+        enc.onOutput = { [weak self, weak enc] sb in
+            guard let self, let fmt = sb.formatDescription else { return }
+            let key = AnnexB.isKeyframe(sb)
+            if key, let ps = AnnexB.parameterSets(fmt, hevc: hevc), ps != lastConfig {
+                lastConfig = ps
+                server.send(configMessage(codec: codec, width: w, height: h, parameterSets: ps))
+                Log.info("CONFIG sent: \(codec.rawValue) \(w)x\(h), \(ps.count) bytes of parameter sets")
+            }
+            guard lastConfig != nil,
+                  let au = AnnexB.accessUnit(sb, nalLengthSize: AnnexB.nalLengthSize(fmt, hevc: hevc)) else { return }
+            let pts = UInt64(max(0, sb.presentationTimeStamp.seconds) * 1_000_000)
+            if !server.sendFrame(frameMessage(keyframe: key, ptsMicros: pts, accessUnit: au), keyframe: key) {
+                enc?.requestKeyframe() // dropped a frame: next one must be a keyframe to recover
+            }
+        }
+        encoder = enc
+        capturer.onFrame = { [weak enc] pb, pts in enc?.encode(pb, pts: pts) }
+        let displayID = display.displayID
+        let ok = blocking { [capturer, fps] in try await capturer.start(displayID: displayID, width: w, height: h, fps: fps) }
+        if !ok {
+            Log.error("capture failed. Is Screen Recording granted to DisplayBridge.app? (System Settings → Privacy & Security)")
+            server.dropClient()
+        }
+    }
+
+    private func stopStream() {
+        _ = blocking { [capturer] in await capturer.stop() }
+        capturer.onFrame = nil
+        encoder?.invalidate()
+        encoder = nil
+    }
+
+    private func fatal(_ message: String) {
+        Log.error(message)
+        server.send(encodeMessage(.bye))
+        server.dropClient()
+    }
+
+    /// VirtualDisplay work runs on the main thread (it spins the main run loop while waiting).
+    @discardableResult
+    private func onMain<T>(_ work: () -> T) -> T { Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work) }
+}
+
+/// Runs async work to completion from a plain thread. Returns false if it threw.
+func blocking(_ work: @escaping () async throws -> Void) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    var ok = true
+    Task {
+        do { try await work() } catch { Log.error("\(error.localizedDescription)"); ok = false }
+        done.signal()
+    }
+    done.wait()
+    return ok
+}

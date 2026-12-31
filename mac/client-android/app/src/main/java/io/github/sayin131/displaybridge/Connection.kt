@@ -1,0 +1,194 @@
+package io.github.sayin131.displaybridge
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import org.json.JSONObject
+import android.os.SystemClock
+import android.util.Log
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** What the phone tells the Mac in HELLO. Read fresh on every connect. */
+class ScreenInfo(val width: Int, val height: Int, val dpi: Int, val maxFps: Int, val codecMask: Int)
+
+/**
+ * Socket to the Mac at 127.0.0.1:port (adb reverse carries it over USB). Reconnects every 1 s.
+ * Reader thread parses messages; one writer thread sends everything outgoing.
+ */
+class Connection(
+    private val port: Int,
+    private val decoder: VideoDecoder,
+    private val screenInfo: () -> ScreenInfo,
+    private val onJpeg: (Bitmap?) -> Unit,
+    private val onStreamSize: (Int, Int) -> Unit,
+) {
+    @Volatile private var windows = false
+    @Volatile private var running = true
+    @Volatile private var socket: Socket? = null
+    @Volatile private var out: OutputStream? = null
+    private val writer = Executors.newSingleThreadScheduledExecutor()
+    private val reader = Thread(::readLoop, "reader")
+
+    fun start() {
+        reader.start()
+        writer.scheduleWithFixedDelay({
+            if (out != null && !windows) write(Protocol.ping(SystemClock.elapsedRealtimeNanos() / 1000))
+        }, 1, 1, TimeUnit.SECONDS)
+    }
+
+    fun stop() {
+        running = false
+        closeSocket()
+        writer.shutdownNow()
+    }
+
+    fun send(message: ByteArray) {
+        if (out == null || !running) return
+        if (windows) { runCatching { writer.execute { translate(message) } }; return }
+        runCatching { writer.execute { write(message) } } // rejected only while shutting down
+    }
+
+    private fun write(message: ByteArray) {
+        val o = out ?: return
+        try {
+            o.write(message)
+            o.flush()
+        } catch (e: IOException) {
+            Log.w(Protocol.TAG, "write failed: ${e.message}")
+            closeSocket()
+        }
+    }
+
+    private fun closeSocket() {
+        out = null
+        runCatching { socket?.close() }
+    }
+
+    private fun readLoop() {
+        var waitingLogged = false
+        var tryWindows = false
+        while (running) {
+            try {
+                val s = Socket()
+                s.tcpNoDelay = true
+                windows = tryWindows
+                tryWindows = !tryWindows // alternate Mac and Windows until one answers
+                s.connect(InetSocketAddress("127.0.0.1", if (windows) 7878 else port), 1000)
+                s.soTimeout = if (windows) 10000 else 3000 // nothing from the Mac for 3 s → link is dead
+                socket = s
+                val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
+                out = s.getOutputStream()
+                if (windows) windowsSession(input) else {
+                val info = screenInfo()
+                send(Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask))
+                Log.i(Protocol.TAG, "connected; HELLO ${info.width}x${info.height} ${info.dpi}dpi ${info.maxFps}fps codecs=${info.codecMask}")
+                waitingLogged = false
+                handleMessages(input)
+                }
+            } catch (e: IOException) {
+                if (!waitingLogged) Log.i(Protocol.TAG, "waiting for host (${e.message ?: e.javaClass.simpleName})")
+                waitingLogged = true
+            } finally {
+                closeSocket()
+                decoder.reset()
+                onJpeg(null)
+            }
+            if (running) SystemClock.sleep(1000)
+        }
+    }
+
+    /** Turns the app's Mac-format touch and resize messages into DDisplay JSON. */
+    private fun translate(m: ByteArray) {
+        val b = java.nio.ByteBuffer.wrap(m)
+        when (m[0].toInt()) {
+            Protocol.RESIZE -> sendJson("start-stream")
+            Protocol.TOUCH -> sendJson("touch") {
+                put("eventType", arrayOf("down", "move", "up", "cancel")[m[5].toInt()])
+                put("normalizedX", (b.getShort(8).toInt() and 0xFFFF) / 65535.0)
+                put("normalizedY", (b.getShort(10).toInt() and 0xFFFF) / 65535.0)
+            }
+        }
+    }
+
+    private fun sendJson(type: String, extra: JSONObject.() -> Unit = {}) {
+        val info = screenInfo()
+        val body = JSONObject().put("type", type).put("protocolVersion", 1)
+            .put("deviceModel", "Meta Quest")
+            .put("screenWidthPx", info.width).put("screenHeightPx", info.height)
+            .put("densityDpi", info.dpi)
+            .apply(extra).toString().toByteArray()
+        write(java.nio.ByteBuffer.allocate(5 + body.size).putInt(body.size).put(1.toByte()).put(body).array())
+    }
+
+    /** DDisplay (Windows): [u32 length][u8 tag][payload]; frames are base64 JPEG inside JSON. */
+    private fun windowsSession(input: DataInputStream) {
+        sendJson("hello")
+        while (running) {
+            val length = input.readInt()
+            if (length < 0 || length > Protocol.MAX_MESSAGE) throw IOException("bad length $length")
+            val tag = input.readUnsignedByte()
+            val payload = ByteArray(length)
+            input.readFully(payload)
+            if (tag != 1) continue
+            val msg = runCatching { JSONObject(String(payload)) }.getOrNull() ?: continue
+            when (msg.optString("type")) {
+                "hello-ack" -> sendJson("start-stream")
+                "screenshot" -> {
+                    val bytes = Base64.decode(msg.optString("imageBase64"), Base64.DEFAULT)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let(onJpeg)
+                }
+                "bye", "stop-stream" -> throw IOException("host stopped")
+            }
+        }
+    }
+
+    private fun handleMessages(input: DataInputStream) {
+        var frames = 0
+        var statsStart = SystemClock.elapsedRealtime()
+        while (running) {
+            val type = input.readUnsignedByte()
+            val length = input.readInt()
+            if (length < 0 || length > Protocol.MAX_MESSAGE) throw IOException("bad message length $length")
+            val payload = ByteArray(length)
+            input.readFully(payload)
+            when (type) {
+                Protocol.CONFIG -> {
+                    val b = java.nio.ByteBuffer.wrap(payload)
+                    val codec = b.get().toInt()
+                    val w = b.short.toInt() and 0xFFFF
+                    val h = b.short.toInt() and 0xFFFF
+                    val cfg = StreamConfig(codec, w, h, payload.copyOfRange(5, payload.size))
+                    Log.i(Protocol.TAG, "CONFIG ${cfg.mime} ${w}x$h")
+                    onStreamSize(w, h)
+                    decoder.configure(cfg)
+                }
+                Protocol.FRAME -> {
+                    val key = payload[0].toInt() and 1 == 1
+                    val pts = java.nio.ByteBuffer.wrap(payload, 1, 8).long
+                    decoder.submit(payload.copyOfRange(9, payload.size), pts, key)
+                    frames++
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - statsStart >= 5000) {
+                        Log.i(Protocol.TAG, "received ${"%.1f".format(frames * 1000.0 / (now - statsStart))} fps")
+                        frames = 0
+                        statsStart = now
+                    }
+                }
+                Protocol.PONG -> {
+                    val sent = java.nio.ByteBuffer.wrap(payload).long
+                    val rttMs = (SystemClock.elapsedRealtimeNanos() / 1000 - sent) / 1000.0
+                    Log.d(Protocol.TAG, "rtt ${"%.2f".format(rttMs)} ms")
+                }
+                Protocol.BYE -> throw IOException("host said BYE")
+                else -> throw IOException("unknown message type $type")
+            }
+        }
+    }
+}

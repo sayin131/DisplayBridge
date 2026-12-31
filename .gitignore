@@ -1,0 +1,24 @@
+# Rust (Windows host)
+windows/target/
+
+# Swift (Mac host)
+.build/
+.swiftpm/
+mac/host-mac/build/
+
+# Android (Quest app)
+.gradle/
+local.properties
+*.keystore
+*.apk
+mac/client-android/build/
+mac/client-android/app/build/
+
+# Downloads and OS files
+mac/dist/
+*.exe
+*.zip
+.DS_Store
+Thumbs.db
+*.log
+.idea/

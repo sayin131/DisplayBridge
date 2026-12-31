@@ -1,0 +1,142 @@
+//! Windows host for DisplayBridge: ffmpeg captures and hardware-encodes, this relays over USB.
+mod win;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+type Out = Arc<Mutex<TcpStream>>;
+
+fn send(out: &Out, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let mut msg = Vec::with_capacity(5 + len);
+    msg.push(kind);
+    msg.extend((len as u32).to_be_bytes());
+    for p in parts { msg.extend_from_slice(p); }
+    out.lock().unwrap().write_all(&msg)
+}
+
+fn pick_encoder() -> &'static str {
+    ["h264_nvenc", "h264_qsv", "h264_amf"].into_iter().find(|e| {
+        Command::new("ffmpeg")
+            .args(["-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=640x360", "-frames:v", "1", "-c:v", e, "-f", "null", "-"])
+            .status().map(|s| s.success()).unwrap_or(false)
+    }).unwrap_or("libx264")
+}
+
+/// Positions of `00 00 01` start codes with the NAL type that follows.
+fn nals(d: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+    d.windows(4).enumerate().filter(|(_, w)| w[..3] == [0, 0, 1]).map(|(i, w)| (i, w[3] & 31))
+}
+
+/// One NAL (by type) with a 4-byte start code, as the Quest app expects.
+fn parameter_set(frame: &[u8], kind: u8) -> Option<Vec<u8>> {
+    let start = nals(frame).find(|n| n.1 == kind)?.0;
+    let mut end = nals(frame).map(|n| n.0).find(|&i| i > start).unwrap_or(frame.len());
+    while end > start && frame[end - 1] == 0 { end -= 1; }
+    Some([&[0u8][..], &frame[start..end]].concat())
+}
+
+/// Splits ffmpeg's stream at access unit delimiters (NAL 9) and forwards each frame.
+fn relay(mut video: impl Read, out: Out, w: u16, h: u16) -> io::Result<()> {
+    let (mut buf, mut chunk) = (Vec::new(), vec![0u8; 1 << 16]);
+    let (start, mut configured, mut scanned) = (Instant::now(), false, 4);
+    loop {
+        let n = video.read(&mut chunk)?;
+        if n == 0 { return Ok(()); }
+        buf.extend_from_slice(&chunk[..n]);
+        loop {
+            let next = nals(&buf[scanned.min(buf.len())..]).find(|n| n.1 == 9).map(|n| n.0 + scanned);
+            let Some(i) = next else { break };
+            let cut = if buf[i - 1] == 0 { i - 1 } else { i };
+            let frame: Vec<u8> = buf.drain(..cut).collect();
+            scanned = 4;
+            let key = nals(&frame).any(|n| n.1 == 5);
+            if !configured {
+                let (Some(sps), Some(pps)) = (parameter_set(&frame, 7), parameter_set(&frame, 8)) else { continue };
+                send(&out, 0x81, &[&[1], &w.to_be_bytes(), &h.to_be_bytes(), &sps, &pps])?;
+                configured = true;
+            }
+            let pts = start.elapsed().as_micros() as u64;
+            send(&out, 0x82, &[&[key as u8], &pts.to_be_bytes(), &frame])?;
+        }
+        scanned = buf.len().saturating_sub(3).max(4); // don't rescan old bytes
+    }
+}
+
+struct Stream { child: Child, thread: JoinHandle<()> }
+impl Stream {
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.thread.join();
+    }
+}
+
+fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<Stream> {
+    let monitor = win::second_monitor().ok_or_else(|| io::Error::other("no second monitor: is the virtual display on?"))?;
+    win::resize(&monitor, w, h);
+    thread::sleep(Duration::from_millis(500));
+    let r = win::second_monitor().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
+    let (w, h) = ((r[2] - r[0]) as u16, (r[3] - r[1]) as u16);
+    let tune: &[&str] = match encoder {
+        "h264_nvenc" => &["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0"],
+        "h264_qsv" => &["-preset", "veryfast", "-async_depth", "1"],
+        "h264_amf" => &["-usage", "ultralowlatency"],
+        _ => &["-preset", "ultrafast", "-tune", "zerolatency"],
+    };
+    let mut child = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg(format!("ddagrab=output_idx={index}:framerate=60"))
+        .args(["-vf", "hwdownload,format=bgra,format=nv12", "-c:v", encoder])
+        .args(tune)
+        .args(["-b:v", "30M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
+        .stdout(Stdio::piped()).spawn()?;
+    let video = child.stdout.take().unwrap();
+    let out = out.clone();
+    let thread = thread::spawn(move || { let _ = relay(video, out, w, h); });
+    Ok(Stream { child, thread })
+}
+
+fn serve(mut input: TcpStream, encoder: &str, index: &str, stream: &mut Option<Stream>) -> io::Result<()> {
+    input.set_nodelay(true)?;
+    let out: Out = Arc::new(Mutex::new(input.try_clone()?));
+    loop {
+        let mut head = [0u8; 5];
+        input.read_exact(&mut head)?;
+        let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+        if len > 64 { return Err(io::Error::other("bad message")); }
+        let mut p = vec![0; len];
+        input.read_exact(&mut p)?;
+        let at = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]);
+        match (head[0], len) {
+            (1, 10) | (2, 6) => {
+                let i = if head[0] == 1 { 2 } else { 0 };
+                if let Some(s) = stream.take() { s.stop(); }
+                *stream = Some(start(&out, encoder, index, at(i) as u32, at(i + 2) as u32)?);
+            }
+            (3, 7) => win::mouse(p[0], at(3), at(5)),
+            (5, 8) => send(&out, 0x85, &[&p])?,
+            _ => {}
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    win::init();
+    let index = std::env::args().nth(1).unwrap_or_else(|| "1".into());
+    let encoder = pick_encoder();
+    let listener = TcpListener::bind("127.0.0.1:27183")?;
+    if !Command::new("adb").args(["reverse", "tcp:27183", "tcp:27183"]).status()?.success() {
+        eprintln!("adb reverse failed: plug in the Quest, allow USB debugging, then restart");
+    }
+    println!("Encoder {encoder}. Open DisplayBridge on the headset.");
+    for client in listener.incoming() {
+        let mut stream = None;
+        if let Err(e) = serve(client?, encoder, &index, &mut stream) { eprintln!("disconnected: {e}"); }
+        if let Some(s) = stream { s.stop(); }
+    }
+    Ok(())
+}
