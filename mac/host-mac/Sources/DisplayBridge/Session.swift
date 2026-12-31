@@ -21,8 +21,13 @@ final class Session: ServerDelegate {
     private var connected = false
 
     private let key: String
+    let slot: Int
+    private var asked = false
+    var onNewWindow: (() -> Void)?
+    var isConnected: Bool { server.hasClient }
 
     init(config: Config, slot: Int = 0) {
+        self.slot = slot
         key = slot == 0 ? "screen" : "screen\(slot)"
         self.config = config
         server = Server(port: config.port)
@@ -45,6 +50,8 @@ final class Session: ServerDelegate {
     var virtualID: CGDirectDisplayID { display.displayID }
 
     /// The Quest app reconnects by itself and picks up the new choice.
+    func remember(_ id: CGDirectDisplayID) { UserDefaults.standard.set(Int(id), forKey: key) }
+
     func select(_ id: CGDirectDisplayID) {
         UserDefaults.standard.set(Int(id), forKey: key)
         queue.async { [self] in if connected { server.dropClient() } }
@@ -70,6 +77,10 @@ final class Session: ServerDelegate {
             connected = true
             removal?.cancel()
             removal = nil
+            if slot > 0 && !asked {
+                asked = true
+                DispatchQueue.main.sync { onNewWindow?() } // choose before the stream starts
+            }
         }
     }
 
@@ -79,6 +90,7 @@ final class Session: ServerDelegate {
             stopStream()
             let work = DispatchWorkItem { [self] in
                 guard !connected else { return }
+                asked = false
                 Log.info("no reconnect within \(Int(Config.reconnectGraceSeconds)) s: removing display")
                 onMain { display.destroy() }
             }
@@ -109,7 +121,8 @@ final class Session: ServerDelegate {
         guard CGMainDisplayID() != display.displayID, h > 0,
               let m = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return (w, h) }
         let height = m.height * 2
-        return (Int(Double(height) * Double(w) / Double(h)) & ~1, height)
+        let shape = min(2.4, max(1.0, Double(w) / Double(h))) // no extreme shapes
+        return (Int(Double(height) * shape) & ~1, height)
     }
 
     /// Creates or reshapes the virtual display to suit the Quest window.
@@ -120,7 +133,8 @@ final class Session: ServerDelegate {
             desktop = want
             return onMain { display.create(widthPx: want.width, heightPx: want.height, dpi: dpi) }
         }
-        if want == desktop { return true }
+        // rebuilding a display is slow and freezes the menu: ignore small shape changes
+        if want.height == desktop.height && abs(want.width - desktop.width) < desktop.width / 10 { return true }
         desktop = want
         return onMain { display.resize(widthPx: want.width, heightPx: want.height, dpi: dpi) }
     }

@@ -16,7 +16,7 @@
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
             android:launchMode="standard">
-            <layout android:defaultWidth="1280dp" android:defaultHeight="720dp" />
+            <layout android:defaultWidth="1280dp" android:defaultHeight="720dp" android:minWidth="640dp" android:minHeight="360dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

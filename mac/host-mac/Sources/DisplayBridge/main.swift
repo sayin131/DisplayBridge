@@ -34,7 +34,8 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let ours = sessions.map { $0.virtualID }
-        for (slot, session) in sessions.enumerated() {
+        for session in sessions where session.slot == 0 || session.isConnected {
+            let slot = session.slot
             let sub = NSMenu()
             func add(_ title: String, _ id: Int) {
                 let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
@@ -68,6 +69,28 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
         menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
+    /// Asked on the Mac each time the Quest opens another window.
+    func ask(_ session: Session) {
+        var ids = [0]
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
+        picker.addItem(withTitle: "Create a new extended display")
+        let ours = sessions.map { $0.virtualID }
+        for screen in NSScreen.screens {
+            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  !ours.contains(n.uint32Value) else { continue }
+            picker.menu?.addItem(withTitle: "Mirror \(screen.localizedName)", action: nil, keyEquivalent: "")
+            ids.append(n.intValue)
+        }
+        let alert = NSAlert()
+        alert.messageText = "New Quest window \(session.slot + 1)"
+        alert.informativeText = "What should it show?"
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "Show")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        session.remember(CGDirectDisplayID(ids[max(0, picker.indexOfSelectedItem)]))
+    }
+
     @objc func toggleWifi() {
         let on = !UserDefaults.standard.bool(forKey: "wifi")
         UserDefaults.standard.set(on, forKey: "wifi")
@@ -91,7 +114,7 @@ func adbReverse(_ port: Int) {
 
 switch command {
 case "app":
-    let sessions = (0..<3).map { slot -> Session in
+    let sessions = (0..<16).map { slot -> Session in
         var config = Config.parse([])
         config.port += UInt16(slot)
         if slot > 0 { config.name += " \(slot + 1)" }
@@ -102,7 +125,7 @@ case "app":
     }
     _ = CGRequestScreenCaptureAccess()
     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    let tunnels = { (27183...27185).forEach { adbReverse($0) } }
+    let tunnels = { (27183...27198).forEach { adbReverse($0) } }
     tunnels()
     Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in tunnels() }
     let app = NSApplication.shared
@@ -111,6 +134,7 @@ case "app":
     item.button?.title = "DisplayBridge"
     let menu = NSMenu()
     let screens = ScreenMenu(sessions)
+    for session in sessions { session.onNewWindow = { [unowned session] in screens.ask(session) } }
     menu.delegate = screens
     item.menu = menu
     _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in

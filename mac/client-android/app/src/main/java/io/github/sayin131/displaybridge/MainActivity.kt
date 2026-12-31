@@ -46,7 +46,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var jpeg: ImageView
 
     private companion object {
-        const val WINDOWS = 3
+        const val WINDOWS = 16
         val openPorts = mutableListOf<Int>()
     }
 
@@ -225,7 +225,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun scheduleResize() {
         ui.removeCallbacks(resizeCheck)
-        ui.postDelayed(resizeCheck, 300)
+        ui.postDelayed(resizeCheck, 900) // wait until dragging has stopped
     }
 
     private fun currentSize(): Pair<Int, Int> =
@@ -254,8 +254,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun screenInfo(): ScreenInfo {
         val (ww, wh) = currentSize() // desktop follows the window, at 2x for sharp text
         val s = minOf(1.5f, 3840f / ww, 2160f / wh) // stream quality follows the window
-        val w = (ww * s).toInt() and 1.inv()
-        val h = (wh * s).toInt() and 1.inv()
+        val w = (ww * s).toInt().coerceAtLeast(640) and 1.inv()
+        val h = (wh * s).toInt().coerceAtLeast(360) and 1.inv()
         val dpi = 220
         val fps = (display?.refreshRate ?: 60f).roundToInt().coerceIn(1, 255)
         return ScreenInfo(w, h, dpi, fps, hardwareCodecs())

@@ -4,7 +4,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -77,17 +76,18 @@ impl Stream {
     }
 }
 
-fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<Stream> {
-    let monitor = win::selected().ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
+fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32) -> io::Result<Stream> {
+    let monitor = win::screen(pick.0).ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
     let (limit_w, limit_h) = (w, h);
-    if RESIZE.load(Ordering::Relaxed) {
+    if pick.1 {
         // as tall as the main screen, shaped like the Quest window
         let tall = win::monitors().iter().find(|m| win::primary(m))
             .map(|m| (m.rect[3] - m.rect[1]) as u32).unwrap_or(h);
-        win::resize(&monitor, tall * w / h.max(1), tall);
+        let shape = (w as f64 / h.max(1) as f64).clamp(1.0, 2.4);
+        win::resize(&monitor, (tall as f64 * shape) as u32, tall);
     }
     thread::sleep(Duration::from_millis(500));
-    let r = win::selected().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
+    let r = win::screen(pick.0).ok_or_else(|| io::Error::other("monitor lost"))?.rect;
     let (sw, sh) = ((r[2] - r[0]) as f64, (r[3] - r[1]) as f64);
     let fit = (limit_w as f64 / sw).min(limit_h as f64 / sh).min(1.0);
     let (w, h) = ((sw * fit) as u16 & !1, (sh * fit) as u16 & !1);
@@ -99,7 +99,7 @@ fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<St
     };
     let mut child = Command::new("ffmpeg")
         .args(["-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!("ddagrab=output_idx={index}:framerate=60"))
+        .arg(format!("ddagrab=output_idx={}:framerate=60", pick.0))
         .arg("-vf").arg(format!("hwdownload,format=bgra,scale={w}:{h},format=nv12"))
         .args(["-c:v", encoder])
         .args(tune)
@@ -111,7 +111,7 @@ fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<St
     Ok(Stream { child, thread })
 }
 
-fn serve(mut input: TcpStream, encoder: &str, index: &str, stream: &mut Option<Stream>) -> io::Result<()> {
+fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<Stream>) -> io::Result<()> {
     input.set_nodelay(true)?;
     let out: Out = Arc::new(Mutex::new(input.try_clone()?));
     loop {
@@ -126,16 +126,17 @@ fn serve(mut input: TcpStream, encoder: &str, index: &str, stream: &mut Option<S
             (1, 10) | (2, 6) => {
                 let i = if head[0] == 1 { 2 } else { 0 };
                 if let Some(s) = stream.take() { s.stop(); }
-                *stream = Some(start(&out, encoder, index, at(i) as u32, at(i + 2) as u32)?);
+                *stream = Some(start(&out, encoder, pick, at(i) as u32, at(i + 2) as u32)?);
             }
-            (3, 7) => win::mouse(p[0], at(3), at(5)),
+            (3, 7) => win::mouse(pick.0, p[0], at(3), at(5)),
             (5, 8) => send(&out, 0x85, &[&p])?,
             _ => {}
         }
     }
 }
 
-static RESIZE: AtomicBool = AtomicBool::new(false);
+type Choice = (usize, bool); // screen number, resize it to fit
+static PROMPT: Mutex<()> = Mutex::new(()); // one question at a time
 
 fn ask(question: &str) -> io::Result<String> {
     print!("{question} ");
@@ -146,7 +147,8 @@ fn ask(question: &str) -> io::Result<String> {
 }
 
 /// Lists the screens and returns the ffmpeg output index of the chosen one.
-fn choose_screen() -> io::Result<String> {
+fn choose_screen(window: u16) -> io::Result<Choice> {
+    println!("\nQuest window {}:", window + 1);
     let all = win::monitors();
     for (i, m) in all.iter().enumerate() {
         let [l, t, r, b] = m.rect;
@@ -158,12 +160,8 @@ fn choose_screen() -> io::Result<String> {
             _ => println!("Type a number from the list."),
         }
     };
-    win::SELECTED.store(n, Ordering::Relaxed);
-    if !win::primary(&all[n]) {
-        let yes = ask("Change its resolution to fit the Quest window? (y/N)")? == "y";
-        RESIZE.store(yes, Ordering::Relaxed);
-    }
-    Ok(n.to_string())
+    let fit = !win::primary(&all[n]) && ask("Change its resolution to fit the Quest window? (y/N)")? == "y";
+    Ok((n, fit))
 }
 
 /// Eight digit pairing code, remembered between runs.
@@ -190,39 +188,46 @@ fn authorize(client: &mut TcpStream, code: &str) -> io::Result<bool> {
     Ok(ok)
 }
 
+/// Serves one Quest window; asks which screen unless it just dropped and came back.
+fn listen(window: u16, listener: TcpListener, encoder: &'static str, code: String) {
+    let mut last: Option<(Choice, Instant)> = None;
+    for mut client in listener.incoming().flatten() {
+        if !authorize(&mut client, &code).unwrap_or(false) { continue; }
+        let pick = match last {
+            Some((pick, left)) if left.elapsed() < Duration::from_secs(10) => pick,
+            _ => {
+                let _one = PROMPT.lock().unwrap();
+                match choose_screen(window) { Ok(pick) => pick, Err(_) => continue }
+            }
+        };
+        let mut stream = None;
+        if let Err(e) = serve(client, encoder, pick, &mut stream) { eprintln!("window {} disconnected: {e}", window + 1); }
+        if let Some(s) = stream { s.stop(); }
+        last = Some((pick, Instant::now()));
+    }
+}
+
 fn main() -> io::Result<()> {
     win::init();
-    let index = choose_screen()?;
     let encoder = pick_encoder();
-    let window = loop {
-        match ask("Which Quest window is this for? (1-3, Enter = 1)")?.as_str() {
-            "" | "1" => break 0u16,
-            "2" => break 1,
-            "3" => break 2,
-            _ => println!("Type 1, 2 or 3."),
-        }
-    };
-    let port = 27183 + window;
-    let tunnel = format!("tcp:{port}");
     let wifi = ask("Also allow Wi-Fi connections? (y/N)")? == "y";
     let code = pair_code()?;
-    let listener = TcpListener::bind((if wifi { "0.0.0.0" } else { "127.0.0.1" }, port))?;
+    let mut threads = Vec::new();
+    for window in 0..16u16 {
+        let port = 27183 + window;
+        let listener = TcpListener::bind((if wifi { "0.0.0.0" } else { "127.0.0.1" }, port))?;
+        let tunnel = format!("tcp:{port}");
+        let _ = Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status();
+        let code = code.clone();
+        threads.push(thread::spawn(move || listen(window, listener, encoder, code)));
+    }
     if wifi {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let ip = probe.connect("8.8.8.8:80").and_then(|_| probe.local_addr())
             .map(|a| a.ip().to_string()).unwrap_or("run ipconfig".into());
         println!("On the Quest, add computer: IP {ip}, pairing code {code}");
     }
-    if !Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status().map(|s| s.success()).unwrap_or(false) {
-        eprintln!("adb reverse failed: plug in the Quest, allow USB debugging, then restart");
-    }
     println!("Encoder {encoder}. Open DisplayBridge on the headset.");
-    for client in listener.incoming() {
-        let mut stream = None;
-        let mut client = client?;
-        if !authorize(&mut client, &code).unwrap_or(false) { continue; }
-        if let Err(e) = serve(client, encoder, &index, &mut stream) { eprintln!("disconnected: {e}"); }
-        if let Some(s) = stream { s.stop(); }
-    }
+    for t in threads { let _ = t.join(); }
     Ok(())
 }

@@ -1,6 +1,4 @@
 //! Minimal user32 bindings: find the virtual monitor, resize it, move the mouse.
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Monitor { size: u32, pub rect: [i32; 4], work: [i32; 4], flags: u32, name: [u16; 32] }
@@ -36,8 +34,7 @@ pub fn monitors() -> Vec<Monitor> {
     found
 }
 
-pub static SELECTED: AtomicUsize = AtomicUsize::new(0);
-pub fn selected() -> Option<Monitor> { monitors().get(SELECTED.load(Ordering::Relaxed)).copied() }
+pub fn screen(index: usize) -> Option<Monitor> { monitors().get(index).copied() }
 pub fn primary(m: &Monitor) -> bool { m.flags & 1 != 0 }
 
 /// Switches to the supported mode closest in shape, then size. DEVMODEW is 55 u32s.
@@ -57,8 +54,8 @@ pub fn resize(m: &Monitor, w: u32, h: u32) {
     }
 }
 
-pub fn mouse(action: u8, x: u16, y: u16) {
-    let Some(m) = selected() else { return };
+pub fn mouse(index: usize, action: u8, x: u16, y: u16) {
+    let Some(m) = screen(index) else { return };
     let [l, t, r, b] = m.rect;
     unsafe {
         SetCursorPos(l + (x as i64 * (r - l - 1) as i64 / 65535) as i32,
