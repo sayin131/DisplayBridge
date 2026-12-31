@@ -17,6 +17,7 @@ final class Session: ServerDelegate {
     private var phoneSize = (width: 0, height: 0, dpi: 0)
     private var fps = 60
     private var removal: DispatchWorkItem?
+    private var desktop = (width: 0, height: 0)
     private var connected = false
 
     private let key: String
@@ -103,12 +104,25 @@ final class Session: ServerDelegate {
 
     // MARK: Session logic (on queue)
 
-    /// An extended display copies the Mac's main screen (1440x900 stays 1440x900, at 2x sharpness).
-    /// Mirroring keeps the Quest window size as its upper limit.
+    /// Extended display: as tall as the Mac's main screen (same text size), shaped like the Quest window.
     private func wanted(_ w: Int, _ h: Int) -> (width: Int, height: Int) {
-        guard mirrorID == 0, CGMainDisplayID() != display.displayID,
+        guard CGMainDisplayID() != display.displayID, h > 0,
               let m = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return (w, h) }
-        return (m.width * 2, m.height * 2)
+        let height = m.height * 2
+        return (Int(Double(height) * Double(w) / Double(h)) & ~1, height)
+    }
+
+    /// Creates or reshapes the virtual display to suit the Quest window.
+    private func fitDisplay(_ dpi: Int) -> Bool {
+        if mirrorID != 0 { onMain { display.destroy() }; return true }
+        let want = wanted(phoneSize.width, phoneSize.height)
+        if display.displayID == 0 {
+            desktop = want
+            return onMain { display.create(widthPx: want.width, heightPx: want.height, dpi: dpi) }
+        }
+        if want == desktop { return true }
+        desktop = want
+        return onMain { display.resize(widthPx: want.width, heightPx: want.height, dpi: dpi) }
     }
 
     private func hello(_ h: Hello) {
@@ -122,27 +136,17 @@ final class Session: ServerDelegate {
         codec = (h.codecMask & 2 != 0 && config.codec != .h264) ? .hevc : .h264
         if config.codec == .hevc && h.codecMask & 2 == 0 { Log.info("phone has no HEVC decoder: using h264") }
         fps = min(config.fps, h.maxFps > 0 ? h.maxFps : 60)
-        let want = wanted(h.width, h.height)
-        if mirrorID != 0 {
-            phoneSize = (want.width, want.height, h.dpi)
-            onMain { display.destroy() }
-        } else if display.displayID != 0 && (want.width, want.height) != (phoneSize.width, phoneSize.height) {
-            phoneSize = (want.width, want.height, h.dpi)
-            guard onMain({ display.resize(widthPx: want.width, heightPx: want.height, dpi: h.dpi) }) else { return fatal("resize failed") }
-        } else if display.displayID == 0 {
-            phoneSize = (want.width, want.height, h.dpi)
-            guard onMain({ display.create(widthPx: want.width, heightPx: want.height, dpi: h.dpi) }) else { return fatal("cannot create virtual display") }
-        }
+        phoneSize = (h.width, h.height, h.dpi)
+        guard fitDisplay(h.dpi) else { return fatal("cannot create virtual display") }
         startStream()
     }
 
-    private func resize(_ windowW: Int, _ windowH: Int, _ dpi: Int) {
-        let (w, h) = wanted(windowW, windowH)
+    private func resize(_ w: Int, _ h: Int, _ dpi: Int) {
         guard connected, (w, h) != (phoneSize.width, phoneSize.height) else { return }
         Log.info("RESIZE: \(w)x\(h) px, \(dpi) dpi")
         stopStream()
         phoneSize = (w, h, dpi)
-        guard mirrorID != 0 || onMain({ display.resize(widthPx: w, heightPx: h, dpi: dpi) }) else { return fatal("resize failed") }
+        guard fitDisplay(dpi) else { return fatal("resize failed") }
         startStream()
     }
 
@@ -159,13 +163,14 @@ final class Session: ServerDelegate {
             onMain { display.destroy() }
             exit(1)
         }
-        var size = (Double(phoneSize.width), Double(phoneSize.height))
+        // encode no more pixels than the Quest window can show
+        let limit = (Double(phoneSize.width), Double(phoneSize.height))
+        var size = (Double(desktop.width), Double(desktop.height))
         if mirrorID != 0, let m = CGDisplayCopyDisplayMode(mirrorID) {
-            // keep the mirrored screen's shape, no larger than the Quest window needs
-            let pw = Double(m.pixelWidth), ph = Double(m.pixelHeight)
-            let s = min(1, size.0 / pw, size.1 / ph)
-            size = (pw * s, ph * s)
+            size = (Double(m.pixelWidth), Double(m.pixelHeight))
         }
+        let fit = min(1, limit.0 / size.0, limit.1 / size.1)
+        size = (size.0 * fit, size.1 * fit)
         let w = Int(size.0) & ~1, h = Int(size.1) & ~1 // encoders want even sizes
         guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: config.bitrateMbps) else {
             return fatal("cannot create \(codec.rawValue) encoder")

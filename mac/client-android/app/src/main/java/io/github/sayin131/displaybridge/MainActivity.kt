@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowInsets
@@ -68,6 +69,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener { showMenu(it) }
         }
         root.addView(menu, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        menu.alpha = 0f // invisible until the pointer is over it
+        menu.minWidth = 200
+        menu.gravity = Gravity.CENTER
+        menu.setOnHoverListener { v, e ->
+            v.alpha = if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) 0f else 1f
+            false
+        }
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) scheduleResize()
+        }
         setContentView(root)
         view.holder.addCallback(this)
 
@@ -163,7 +174,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun currentSize(): Pair<Int, Int> =
-        windowManager.currentWindowMetrics.bounds.let { it.width() to it.height() }
+        if (root.width > 0 && root.height > 0) root.width to root.height
+        else windowManager.currentWindowMetrics.bounds.let { it.width() to it.height() }
 
     private fun onStreamSize(w: Int, h: Int) {
         streamSize = w to h
@@ -186,7 +198,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun screenInfo(): ScreenInfo {
         val (ww, wh) = currentSize() // desktop follows the window, at 2x for sharp text
-        val s = minOf(2f, 3840f / ww, 2160f / wh)
+        val s = minOf(1.5f, 3840f / ww, 2160f / wh) // stream quality follows the window
         val w = (ww * s).toInt() and 1.inv()
         val h = (wh * s).toInt() and 1.inv()
         val dpi = 220

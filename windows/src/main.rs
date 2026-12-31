@@ -78,16 +78,18 @@ impl Stream {
 
 fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<Stream> {
     let monitor = win::selected().ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
+    let (limit_w, limit_h) = (w, h);
     if RESIZE.load(Ordering::Relaxed) {
-        // copy the main screen's resolution; fall back to the Quest window size
-        let (mw, mh) = win::monitors().iter().find(|m| win::primary(m))
-            .map(|m| ((m.rect[2] - m.rect[0]) as u32, (m.rect[3] - m.rect[1]) as u32))
-            .unwrap_or((w, h));
-        win::resize(&monitor, mw, mh);
+        // as tall as the main screen, shaped like the Quest window
+        let tall = win::monitors().iter().find(|m| win::primary(m))
+            .map(|m| (m.rect[3] - m.rect[1]) as u32).unwrap_or(h);
+        win::resize(&monitor, tall * w / h.max(1), tall);
     }
     thread::sleep(Duration::from_millis(500));
     let r = win::selected().ok_or_else(|| io::Error::other("monitor lost"))?.rect;
-    let (w, h) = ((r[2] - r[0]) as u16, (r[3] - r[1]) as u16);
+    let (sw, sh) = ((r[2] - r[0]) as f64, (r[3] - r[1]) as f64);
+    let fit = (limit_w as f64 / sw).min(limit_h as f64 / sh).min(1.0);
+    let (w, h) = ((sw * fit) as u16 & !1, (sh * fit) as u16 & !1);
     let tune: &[&str] = match encoder {
         "h264_nvenc" => &["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0"],
         "h264_qsv" => &["-preset", "veryfast", "-async_depth", "1"],
@@ -97,7 +99,8 @@ fn start(out: &Out, encoder: &str, index: &str, w: u32, h: u32) -> io::Result<St
     let mut child = Command::new("ffmpeg")
         .args(["-loglevel", "error", "-f", "lavfi", "-i"])
         .arg(format!("ddagrab=output_idx={index}:framerate=60"))
-        .args(["-vf", "hwdownload,format=bgra,format=nv12", "-c:v", encoder])
+        .arg("-vf").arg(format!("hwdownload,format=bgra,scale={w}:{h},format=nv12"))
+        .args(["-c:v", encoder])
         .args(tune)
         .args(["-b:v", "30M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
         .stdout(Stdio::piped()).spawn()?;
@@ -156,7 +159,7 @@ fn choose_screen() -> io::Result<String> {
     };
     win::SELECTED.store(n, Ordering::Relaxed);
     if !win::primary(&all[n]) {
-        let yes = ask("Change its resolution to match your main screen? (y/N)")? == "y";
+        let yes = ask("Change its resolution to fit the Quest window? (y/N)")? == "y";
         RESIZE.store(yes, Ordering::Relaxed);
     }
     Ok(n.to_string())
