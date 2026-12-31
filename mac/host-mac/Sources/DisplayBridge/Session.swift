@@ -134,7 +134,7 @@ final class Session: ServerDelegate {
             return onMain { display.create(widthPx: want.width, heightPx: want.height, dpi: dpi) }
         }
         // rebuilding a display is slow and freezes the menu: ignore small shape changes
-        if want.height == desktop.height && abs(want.width - desktop.width) < desktop.width / 10 { return true }
+        if want.height == desktop.height && abs(want.width - desktop.width) < desktop.width / 100 { return true }
         desktop = want
         return onMain { display.resize(widthPx: want.width, heightPx: want.height, dpi: dpi) }
     }
