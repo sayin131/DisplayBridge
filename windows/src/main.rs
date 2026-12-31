@@ -103,7 +103,7 @@ impl Stream {
     }
 }
 
-fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32) -> io::Result<Stream> {
+fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32, rate: &str) -> io::Result<Stream> {
     let monitor = win::screen(pick.0).ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
     let (limit_w, limit_h) = (w, h);
     if pick.1 {
@@ -131,7 +131,7 @@ fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32) -> io::Result<S
         .arg("-vf").arg(format!("hwdownload,format=bgra,scale={w}:{h},format=nv12"))
         .args(["-c:v", encoder])
         .args(tune)
-        .args(["-b:v", "30M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
+        .args(["-b:v", rate, "-maxrate", rate, "-bufsize", "2M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
         .stdout(Stdio::piped()).stderr(errors).spawn()?;
     let video = child.stdout.take().unwrap();
     let out = out.clone();
@@ -141,6 +141,8 @@ fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32) -> io::Result<S
 
 fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<Stream>) -> io::Result<()> {
     input.set_nodelay(true)?;
+    // Wi-Fi cannot carry what the cable can: extra data queues up and shows as lag
+    let rate = if input.peer_addr()?.ip().is_loopback() { "30M" } else { "10M" };
     let out: Out = Arc::new(Mutex::new(input.try_clone()?));
     loop {
         let mut head = [0u8; 5];
@@ -154,7 +156,7 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
             (1, 10) | (2, 6) => {
                 let i = if head[0] == 1 { 2 } else { 0 };
                 if let Some(s) = stream.take() { s.stop(); }
-                *stream = Some(start(&out, encoder, pick, at(i) as u32, at(i + 2) as u32)?);
+                *stream = Some(start(&out, encoder, pick, at(i) as u32, at(i + 2) as u32, rate)?);
             }
             (3, 7) => win::mouse(pick.0, p[0], at(3), at(5)),
             (5, 8) => send(&out, 0x85, &[&p])?,

@@ -39,6 +39,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var connection: Connection
     private lateinit var decoder: VideoDecoder
     private var started = false
+    private var pending = false // new window: wait until a computer is picked
     private var sentSize = 0 to 0
     private var streamSize = 0 to 0
     private var port = 0
@@ -92,9 +93,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         current = intent.getStringExtra("conn") ?: prefs().getString("last", "")!!
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         this.jpeg = jpeg
+        pending = intent.getBooleanExtra("choose", false) || !prefs().contains("last")
         connect()
         refreshAddress()
-        if (intent.getBooleanExtra("choose", false) || !prefs().contains("last")) showConnections()
+        if (pending) showConnections()
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
     }
@@ -106,12 +108,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val host = saved.getOrNull(1) ?: "127.0.0.1"
         connection = Connection(port, host, saved.getOrNull(2) ?: "", decoder, ::screenInfo,
             { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
-        if (started) connection.start()
+        if (started && !pending) connection.start()
     }
 
     private fun prefs() = getSharedPreferences("devices", MODE_PRIVATE)
     private fun saved() = prefs().getStringSet("list", emptySet())!!.sorted()
-    private fun use(entry: String) { current = entry; prefs().edit().putString("last", entry).apply(); connect() }
+    private fun use(entry: String) { pending = false; current = entry; prefs().edit().putString("last", entry).apply(); connect() }
 
     private fun showConnections() {
         Toast.makeText(this, "Looking for computers…", Toast.LENGTH_SHORT).show()
@@ -232,7 +234,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!started) {
             started = true
             sentSize = currentSize()
-            connection.start()
+            if (!pending) connection.start()
         }
     }
 
