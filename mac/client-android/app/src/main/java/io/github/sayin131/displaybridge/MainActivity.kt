@@ -42,6 +42,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var sentSize = 0 to 0
     private var streamSize = 0 to 0
     private var port = 0
+    private var current = "" // this window's computer; blank means USB
     private lateinit var jpeg: ImageView
 
     private companion object {
@@ -88,11 +89,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         port = intent.getIntExtra("port", 0).takeIf { it != 0 } ?: freePort() ?: Protocol.DEFAULT_PORT
         openPorts.add(port)
+        current = intent.getStringExtra("conn") ?: prefs().getString("last", "")!!
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         this.jpeg = jpeg
         connect()
         refreshAddress()
-        if (!prefs().contains("last")) showConnections()
+        if (intent.getBooleanExtra("choose", false) || !prefs().contains("last")) showConnections()
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
     }
@@ -100,7 +102,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** (Re)connects using the remembered choice: blank means the USB cable. */
     private fun connect() {
         if (started) connection.stop()
-        val saved = prefs().getString("last", "")!!.split("|")
+        val saved = current.split("|")
         val host = saved.getOrNull(1) ?: "127.0.0.1"
         connection = Connection(port, host, saved.getOrNull(2) ?: "", decoder, ::screenInfo,
             { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
@@ -109,7 +111,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun prefs() = getSharedPreferences("devices", MODE_PRIVATE)
     private fun saved() = prefs().getStringSet("list", emptySet())!!.sorted()
-    private fun use(entry: String) { prefs().edit().putString("last", entry).apply(); connect() }
+    private fun use(entry: String) { current = entry; prefs().edit().putString("last", entry).apply(); connect() }
 
     private fun showConnections() {
         Toast.makeText(this, "Looking for computers…", Toast.LENGTH_SHORT).show()
@@ -120,7 +122,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun listConnections(found: Map<String, String>) {
-        val last = prefs().getString("last", "")
+        val last = current
         val list = saved()
         val new = found.keys.filter { name -> list.none { it.split("|")[0] == name } }
         val names = listOf("Wired (USB)" + if (last == "") "  ✓" else "") +
@@ -166,12 +168,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     /** A saved computer may have a new IP address since last time. */
     private fun refreshAddress() {
-        val last = prefs().getString("last", "")!!
+        val last = current
         if (last == "") return
         Thread {
             val (name, ip, key) = last.split("|")
             val now = Discovery.find()[name]
-            if (now != null && now != ip) ui.post { if (!isDestroyed && prefs().getString("last", "") == last) save(name, now, key) }
+            if (now != null && now != ip) ui.post { if (!isDestroyed && current == last) save(name, now, key) }
         }.start()
     }
 
@@ -184,14 +186,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             menu.add("New window").setOnMenuItemClickListener {
                 val free = freePort()
                 if (free == null) Toast.makeText(this@MainActivity, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
-                else open(free, null)
+                else open(free, null, choose = true)
                 true
             }
         }.show()
     }
 
-    private fun open(newPort: Int, options: ActivityOptions?) {
+    private fun open(newPort: Int, options: ActivityOptions?, choose: Boolean = false) {
         val next = Intent(this, MainActivity::class.java).putExtra("port", newPort)
+            .putExtra("conn", current).putExtra("choose", choose)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
         startActivity(next, options?.toBundle())
     }
