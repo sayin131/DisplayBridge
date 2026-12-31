@@ -30,6 +30,20 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Import signing certificate
+        env:
+          CERT: ${{ secrets.MAC_CERT_P12 }}
+          PASS: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT" ]; then echo "::warning::No certificate secret, signing ad hoc"; exit 0; fi
+          K="$RUNNER_TEMP/sign.keychain-db"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security create-keychain -p ci "$K"
+          security unlock-keychain -p ci "$K"
+          security import "$RUNNER_TEMP/id.p12" -k "$K" -P "$PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci "$K" >/dev/null
+          security list-keychains -d user -s "$K" login.keychain-db
+          rm "$RUNNER_TEMP/id.p12"
       - run: make -C mac/host-mac
       - run: |
           mkdir dmg
