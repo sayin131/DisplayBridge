@@ -32,7 +32,7 @@ final class Server {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1") // loopback only: nothing reachable from the network
+        addr.sin_addr.s_addr = in_addr_t(0) // all interfaces; network clients must pass authorize()
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
@@ -104,14 +104,39 @@ final class Server {
             queuedFrames = 0
             lock.unlock()
             Log.info("phone connected")
-            delegate?.clientConnected()
             Thread.detachNewThread { [weak self] in self?.readLoop(fd) }
         }
     }
 
+    static var pairCode: String {
+        if let c = UserDefaults.standard.string(forKey: "pairCode") { return c }
+        let c = String(Int.random(in: 10_000_000...99_999_999))
+        UserDefaults.standard.set(c, forKey: "pairCode")
+        return c
+    }
+
+    /// USB (loopback) is trusted. Wi-Fi must be switched on and send the pairing code first.
+    private func authorize(_ fd: Int32) -> Bool {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let got = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &len) }
+        }
+        if got == 0 && UInt32(bigEndian: addr.sin_addr.s_addr) >> 24 == 127 { return true }
+        guard UserDefaults.standard.bool(forKey: "wifi"),
+              let h = readExact(fd, 5), h[0] == 6, h[1] == 0, h[2] == 0, h[3] == 0, h[4] == 8,
+              let key = readExact(fd, 8), key == Data(Server.pairCode.utf8) else {
+            sleep(1) // slows down guessing
+            return false
+        }
+        return true
+    }
+
     private func readLoop(_ fd: Int32) {
         var reason = "closed"
-        while true {
+        let allowed = authorize(fd)
+        if allowed { delegate?.clientConnected() }
+        while allowed {
             guard let header = readExact(fd, 5) else { reason = "connection closed or silent for 3 s"; break }
             let type = header[0]
             let length = Int(header[1]) << 24 | Int(header[2]) << 16 | Int(header[3]) << 8 | Int(header[4])

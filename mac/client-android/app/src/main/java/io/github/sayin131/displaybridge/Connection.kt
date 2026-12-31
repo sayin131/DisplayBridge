@@ -24,6 +24,8 @@ class ScreenInfo(val width: Int, val height: Int, val dpi: Int, val maxFps: Int,
  */
 class Connection(
     private val port: Int,
+    private val host: String, // 127.0.0.1 is the USB cable
+    private val code: String,
     private val decoder: VideoDecoder,
     private val screenInfo: () -> ScreenInfo,
     private val onJpeg: (Bitmap?) -> Unit,
@@ -78,13 +80,19 @@ class Connection(
             try {
                 val s = Socket()
                 s.tcpNoDelay = true
-                windows = tryWindows
+                val wired = host == "127.0.0.1"
+                windows = wired && tryWindows
                 tryWindows = !tryWindows // alternate Mac and Windows until one answers
-                s.connect(InetSocketAddress("127.0.0.1", if (windows) 7878 else port), 1000)
+                s.connect(InetSocketAddress(host, if (windows) 7878 else port), 2000)
                 s.soTimeout = if (windows) 10000 else 3000 // nothing from the Mac for 3 s → link is dead
                 socket = s
                 val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
-                out = s.getOutputStream()
+                val stream = s.getOutputStream()
+                if (!wired) { // pairing code goes first, before any ping can be sent
+                    val key = code.toByteArray()
+                    stream.write(java.nio.ByteBuffer.allocate(5 + key.size).put(6.toByte()).putInt(key.size).put(key).array())
+                }
+                out = stream
                 if (windows) windowsSession(input) else {
                 val info = screenInfo()
                 send(Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask))

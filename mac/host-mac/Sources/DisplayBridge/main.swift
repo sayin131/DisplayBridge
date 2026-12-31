@@ -55,7 +55,23 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
             menu.addItem(parent)
         }
         menu.addItem(.separator())
+        let wifi = NSMenuItem(title: "Allow Wi-Fi connections", action: #selector(toggleWifi), keyEquivalent: "")
+        wifi.target = self
+        wifi.state = UserDefaults.standard.bool(forKey: "wifi") ? .on : .off
+        menu.addItem(wifi)
+        if wifi.state == .on {
+            let ips = Host.current().addresses.filter { $0.contains(".") && !$0.hasPrefix("127.") }
+            menu.addItem(withTitle: "IP: " + ips.joined(separator: ", "), action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "Pairing code: " + Server.pairCode, action: nil, keyEquivalent: "")
+        }
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit DisplayBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc func toggleWifi() {
+        let on = !UserDefaults.standard.bool(forKey: "wifi")
+        UserDefaults.standard.set(on, forKey: "wifi")
+        if !on { sessions.forEach { $0.select(CGDirectDisplayID($0.choice)) } } // drops current clients
     }
 
     @objc func pick(_ item: NSMenuItem) {

@@ -2,6 +2,10 @@ package io.github.sayin131.displaybridge
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.app.AlertDialog
+import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.content.Intent
 import android.graphics.Rect
 import android.view.View
@@ -39,6 +43,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var sentSize = 0 to 0
     private var streamSize = 0 to 0
     private var port = 0
+    private lateinit var jpeg: ImageView
 
     private companion object {
         const val WINDOWS = 3
@@ -85,9 +90,58 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         port = intent.getIntExtra("port", 0).takeIf { it != 0 } ?: freePort() ?: Protocol.DEFAULT_PORT
         openPorts.add(port)
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
-        connection = Connection(port, decoder, ::screenInfo, { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
+        this.jpeg = jpeg
+        connect()
+        if (!prefs().contains("last")) showConnections()
         view.setOnTouchListener(TouchSender { connection.send(it) })
         Log.i(Protocol.TAG, "started, port $port")
+    }
+
+    /** (Re)connects using the remembered choice: blank means the USB cable. */
+    private fun connect() {
+        if (started) connection.stop()
+        val saved = prefs().getString("last", "")!!.split("|")
+        val host = saved.getOrNull(1) ?: "127.0.0.1"
+        connection = Connection(port, host, saved.getOrNull(2) ?: "", decoder, ::screenInfo,
+            { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
+        if (started) connection.start()
+    }
+
+    private fun prefs() = getSharedPreferences("devices", MODE_PRIVATE)
+    private fun saved() = prefs().getStringSet("list", emptySet())!!.sorted()
+    private fun use(entry: String) { prefs().edit().putString("last", entry).apply(); connect() }
+
+    private fun showConnections() {
+        val last = prefs().getString("last", "")
+        val list = saved()
+        val names = listOf("Wired (USB)" + if (last == "") "  ✓" else "") +
+            list.map { val p = it.split("|"); "${p[0]} - ${p[1]}" + if (it == last) "  ✓" else "" } +
+            listOf("Add computer (Wi-Fi)", "Forget all computers")
+        AlertDialog.Builder(this).setTitle("Connect to").setItems(names.toTypedArray()) { _, i ->
+            when {
+                i == 0 -> use("")
+                i <= list.size -> use(list[i - 1])
+                i == list.size + 1 -> addComputer()
+                else -> { prefs().edit().clear().apply(); use("") }
+            }
+        }.show()
+    }
+
+    private fun addComputer() {
+        val fields = listOf("Name", "IP address", "Pairing code").map { EditText(this).apply { hint = it; isSingleLine = true } }
+        fields[1].inputType = InputType.TYPE_CLASS_PHONE
+        fields[2].inputType = InputType.TYPE_CLASS_NUMBER
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fields.forEach { addView(it) } }
+        AlertDialog.Builder(this).setTitle("Add computer").setView(box)
+            .setPositiveButton("Connect") { _, _ ->
+                val (name, ip, key) = fields.map { it.text.toString().trim().replace("|", "") }
+                if (ip.isNotEmpty()) {
+                    val entry = "${name.ifEmpty { ip }}|$ip|$key"
+                    val others = saved().filterNot { it.split("|")[1] == ip }
+                    prefs().edit().putStringSet("list", (others + entry).toSet()).apply()
+                    use(entry)
+                }
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun freePort() = (0 until WINDOWS).map { Protocol.DEFAULT_PORT + it }.firstOrNull { it !in openPorts }
@@ -95,6 +149,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun showMenu(anchor: View) {
         PopupMenu(this, anchor).apply {
             menu.add("Reset window size").setOnMenuItemClickListener { resetSize(); true }
+            menu.add("Connections").setOnMenuItemClickListener { showConnections(); true }
             menu.add("New window").setOnMenuItemClickListener {
                 val free = freePort()
                 if (free == null) Toast.makeText(this@MainActivity, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()

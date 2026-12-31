@@ -1,5 +1,6 @@
 //! Windows host for DisplayBridge: ffmpeg captures and hardware-encodes, this relays over USB.
 mod win;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -165,6 +166,30 @@ fn choose_screen() -> io::Result<String> {
     Ok(n.to_string())
 }
 
+/// Eight digit pairing code, remembered between runs.
+fn pair_code() -> io::Result<String> {
+    let path = std::path::Path::new(&std::env::var("APPDATA").unwrap_or_default()).join("DisplayBridge.code");
+    if let Ok(code) = std::fs::read_to_string(&path) {
+        if code.len() == 8 { return Ok(code); }
+    }
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let code = (10_000_000 + random % 90_000_000).to_string();
+    std::fs::write(path, &code)?;
+    Ok(code)
+}
+
+/// USB (loopback) is trusted; network clients must send the pairing code first.
+fn authorize(client: &mut TcpStream, code: &str) -> io::Result<bool> {
+    client.set_read_timeout(Some(Duration::from_secs(5)))?; // the app pings every second
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    if client.peer_addr()?.ip().is_loopback() { return Ok(true); }
+    let mut message = [0u8; 13];
+    let ok = client.read_exact(&mut message).is_ok()
+        && message[..5] == [6, 0, 0, 0, 8] && &message[5..] == code.as_bytes();
+    if !ok { thread::sleep(Duration::from_secs(1)); }
+    Ok(ok)
+}
+
 fn main() -> io::Result<()> {
     win::init();
     let index = choose_screen()?;
@@ -179,14 +204,24 @@ fn main() -> io::Result<()> {
     };
     let port = 27183 + window;
     let tunnel = format!("tcp:{port}");
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    if !Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status()?.success() {
+    let wifi = ask("Also allow Wi-Fi connections? (y/N)")? == "y";
+    let code = pair_code()?;
+    let listener = TcpListener::bind((if wifi { "0.0.0.0" } else { "127.0.0.1" }, port))?;
+    if wifi {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let ip = probe.connect("8.8.8.8:80").and_then(|_| probe.local_addr())
+            .map(|a| a.ip().to_string()).unwrap_or("run ipconfig".into());
+        println!("On the Quest, add computer: IP {ip}, pairing code {code}");
+    }
+    if !Command::new("adb").args(["reverse", tunnel.as_str(), tunnel.as_str()]).status().map(|s| s.success()).unwrap_or(false) {
         eprintln!("adb reverse failed: plug in the Quest, allow USB debugging, then restart");
     }
     println!("Encoder {encoder}. Open DisplayBridge on the headset.");
     for client in listener.incoming() {
         let mut stream = None;
-        if let Err(e) = serve(client?, encoder, &index, &mut stream) { eprintln!("disconnected: {e}"); }
+        let mut client = client?;
+        if !authorize(&mut client, &code).unwrap_or(false) { continue; }
+        if let Err(e) = serve(client, encoder, &index, &mut stream) { eprintln!("disconnected: {e}"); }
         if let Some(s) = stream { s.stop(); }
     }
     Ok(())
