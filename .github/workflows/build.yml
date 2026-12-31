@@ -1,5 +1,10 @@
-name: build
-on: [push, workflow_dispatch]
+name: Build and release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -9,15 +14,18 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - run: bash ./gradlew assembleDebug
         working-directory: mac/client-android
+      - run: cp mac/client-android/app/build/outputs/apk/debug/app-debug.apk quest.apk
       - uses: actions/upload-artifact@v4
-        with: { name: DisplayBridge-apk, path: mac/client-android/app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: apk, path: quest.apk }
+
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --manifest-path windows/Cargo.toml
       - uses: actions/upload-artifact@v4
-        with: { name: DisplayBridge-windows, path: windows/target/release/displaybridge-host.exe }
+        with: { name: windows, path: windows/target/release/displaybridge-host.exe }
+
   mac:
     runs-on: macos-latest
     steps:
@@ -25,4 +33,17 @@ jobs:
       - run: make -C mac/host-mac
       - run: ditto -c -k --keepParent mac/host-mac/build/DisplayBridge.app DisplayBridge-mac.zip
       - uses: actions/upload-artifact@v4
-        with: { name: DisplayBridge-mac, path: DisplayBridge-mac.zip }
+        with: { name: mac, path: DisplayBridge-mac.zip }
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [apk, windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - run: gh release create "v0.1.$GITHUB_RUN_NUMBER" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DisplayBridge 0.1.$GITHUB_RUN_NUMBER" --generate-notes --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
