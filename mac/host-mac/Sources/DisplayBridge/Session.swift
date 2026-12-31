@@ -170,12 +170,12 @@ final class Session: ServerDelegate {
             Log.error("""
                 Screen Recording is not granted to DisplayBridge.app.
                   System Settings → Privacy & Security → Screen & System Audio Recording → turn on DisplayBridge,
-                  then start again (macOS only applies it to a fresh launch).
+                  then restart it (macOS only applies it to a fresh launch).
                 """)
             server.send(encodeMessage(.bye))
             server.flush()
-            onMain { display.destroy() }
-            exit(1)
+            server.dropClient() // stay running; the Quest retries by itself
+            return
         }
         // encode no more pixels than the Quest window can show
         let limit = (Double(phoneSize.width), Double(phoneSize.height))

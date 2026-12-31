@@ -33,6 +33,17 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        for (title, granted, pane) in [("Screen Recording", CGPreflightScreenCaptureAccess(), "Privacy_ScreenCapture"),
+                                       ("Accessibility", AXIsProcessTrusted(), "Privacy_Accessibility")] where !granted {
+            let item = NSMenuItem(title: "Allow \(title)…", action: #selector(openSettings(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pane
+            menu.addItem(item)
+        }
+        let restart = NSMenuItem(title: "Restart DisplayBridge", action: #selector(relaunch), keyEquivalent: "")
+        restart.target = self
+        menu.addItem(restart)
+        menu.addItem(.separator())
         let ours = sessions.map { $0.virtualID }
         for session in sessions where session.slot == 0 || session.isConnected {
             let slot = session.slot
@@ -91,6 +102,20 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
         session.remember(CGDirectDisplayID(ids[max(0, picker.indexOfSelectedItem)]))
     }
 
+    @objc func openSettings(_ item: NSMenuItem) {
+        guard let pane = item.representedObject as? String,
+              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func relaunch() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+        try? p.run()
+        NSApp.terminate(nil)
+    }
+
     @objc func toggleWifi() {
         let on = !UserDefaults.standard.bool(forKey: "wifi")
         UserDefaults.standard.set(on, forKey: "wifi")
@@ -112,54 +137,15 @@ func adbReverse(_ port: Int) {
     try? p.run()
 }
 
-/// Blocks at launch until both permissions are granted, so nothing interrupts later.
-func setupPermissions() {
-    let services = [(CGPreflightScreenCaptureAccess(), "ScreenCapture"), (AXIsProcessTrusted(), "Accessibility")]
-    if services.allSatisfy({ $0.0 }) { return }
-    // remove stale entries left by an older build, so macOS asks afresh
-    for (granted, service) in services where !granted {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        p.arguments = ["reset", service, Bundle.main.bundleIdentifier ?? "io.github.sayin131.displaybridge.host"]
-        try? p.run()
-        p.waitUntilExit()
-    }
-    _ = CGRequestScreenCaptureAccess()
+/// Asks for both permissions at launch without blocking, so the menu and the server always start.
+func requestPermissions() {
+    if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    NSApplication.shared.setActivationPolicy(.accessory)
-    while true {
-        let alert = NSAlert()
-        alert.messageText = "DisplayBridge setup"
-        alert.informativeText = "Turn on DisplayBridge under both Screen Recording and Accessibility, then click Restart.\n\n"
-            + "Accessibility: \(AXIsProcessTrusted() ? "granted" : "needed")\n"
-            + "Screen Recording: macOS applies it after a restart."
-        for title in ["Restart", "Open Screen Recording", "Open Accessibility", "Quit"] { alert.addButton(withTitle: title) }
-        NSApp.activate(ignoringOtherApps: true)
-        let pane: String
-        switch alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue {
-        case 0:
-            let relaunch = Process()
-            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-            relaunch.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
-            try? relaunch.run()
-            exit(0)
-        case 1: pane = "Privacy_ScreenCapture"
-        case 2: pane = "Privacy_Accessibility"
-        default: exit(0)
-        }
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
-        // leave System Settings usable until the person comes back
-        let wait = NSAlert()
-        wait.messageText = "Turn on DisplayBridge in System Settings, then click Done."
-        wait.addButton(withTitle: "Done")
-        wait.window.level = .floating
-        wait.runModal()
-    }
 }
 
 switch command {
 case "app":
-    setupPermissions()
+    requestPermissions()
     let sessions = (0..<16).map { slot -> Session in
         var config = Config.parse([])
         config.port += UInt16(slot)
