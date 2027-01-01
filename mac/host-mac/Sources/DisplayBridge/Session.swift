@@ -104,6 +104,12 @@ final class Session: ServerDelegate {
     func received(_ message: Incoming) {
         switch message {
         case .touch(let t): if activeID != 0 { injector?.handle(t, displayID: activeID) }
+        case .scroll(let x, let y, let steps):
+            guard activeID != 0 else { return }
+            let b = CGDisplayBounds(activeID)
+            CGWarpMouseCursorPosition(CGPoint(x: b.minX + CGFloat(x) / 65535 * b.width, y: b.minY + CGFloat(y) / 65535 * b.height))
+            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(steps * 3), wheel2: 0, wheel3: 0)?
+                .post(tap: .cghidEventTap)
         case .ping(let t): server.send(pongMessage(t))
         case .sound(let mode): queue.async { [self] in audio.set(mode, server: server) }
         case .keyframeRequest:

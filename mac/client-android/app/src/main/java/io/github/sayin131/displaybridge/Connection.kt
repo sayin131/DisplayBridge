@@ -39,6 +39,13 @@ class Connection(
     private var speaker: AudioTrack? = null
 
     private fun soundMessage() = byteArrayOf(7, 0, 0, 0, 1, sound.toByte())
+    @Volatile var stats = "Not connected"
+    fun scroll(x: Float, y: Float, steps: Int) {
+        val px = (x.coerceIn(0f, 1f) * 65535).toInt()
+        val py = (y.coerceIn(0f, 1f) * 65535).toInt()
+        send(byteArrayOf(8, 0, 0, 0, 5, (px shr 8).toByte(), px.toByte(), (py shr 8).toByte(), py.toByte(), steps.toByte()))
+    }
+
     fun chooseSound(mode: Int) { sound = mode; send(soundMessage()) }
 
     private fun play(pcm: ByteArray) {
@@ -184,6 +191,8 @@ class Connection(
 
     private fun handleMessages(input: DataInputStream) {
         var frames = 0
+        var bytes = 0L
+        var rtt = 0.0
         var statsStart = SystemClock.elapsedRealtime()
         while (running) {
             val type = input.readUnsignedByte()
@@ -207,10 +216,13 @@ class Connection(
                     val pts = java.nio.ByteBuffer.wrap(payload, 1, 8).long
                     decoder.submit(payload.copyOfRange(9, payload.size), pts, key)
                     frames++
+                    bytes += length
                     val now = SystemClock.elapsedRealtime()
-                    if (now - statsStart >= 5000) {
-                        Log.i(Protocol.TAG, "received ${"%.1f".format(frames * 1000.0 / (now - statsStart))} fps")
+                    if (now - statsStart >= 1000) {
+                        val seconds = (now - statsStart) / 1000.0
+                        stats = "%.0f fps  ·  %.1f Mbit/s  ·  %.0f ms round trip".format(frames / seconds, bytes * 8 / seconds / 1e6, rtt)
                         frames = 0
+                        bytes = 0
                         statsStart = now
                     }
                 }
@@ -218,6 +230,7 @@ class Connection(
                 Protocol.PONG -> {
                     val sent = java.nio.ByteBuffer.wrap(payload).long
                     val rttMs = (SystemClock.elapsedRealtimeNanos() / 1000 - sent) / 1000.0
+                    rtt = rttMs
                     Log.d(Protocol.TAG, "rtt ${"%.2f".format(rttMs)} ms")
                 }
                 Protocol.BYE -> throw IOException("host said BYE")

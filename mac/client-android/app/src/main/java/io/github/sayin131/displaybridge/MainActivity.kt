@@ -8,7 +8,8 @@ import android.widget.EditText
 import android.content.Intent
 import android.graphics.Rect
 import android.view.View
-import android.widget.PopupMenu
+import android.graphics.drawable.GradientDrawable
+import android.view.ViewGroup
 import android.widget.TextView
 import android.widget.Toast
 import android.content.res.Configuration
@@ -192,25 +193,73 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun freePort() = (0 until WINDOWS).map { Protocol.DEFAULT_PORT + it }.firstOrNull { it !in openPorts }
 
+    private var bar: LinearLayout? = null
+    private var statsView: TextView? = null
+    private val statsTick: Runnable = Runnable {
+        statsView?.text = connection.stats
+        ui.postDelayed(statsTick, 1000)
+    }
+
+    private fun pill(label: String, action: (TextView) -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 15f
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        setPadding(32, 20, 32, 20)
+        val shape = GradientDrawable().apply { cornerRadius = 40f; setColor(0xE61B2454.toInt()) }
+        background = shape
+        setOnHoverListener { _, e ->
+            shape.setColor((if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) 0xE61B2454 else 0xFF4668DC).toInt())
+            false
+        }
+        setOnClickListener { action(this) }
+    }
+
+    private fun hideBar() { bar?.let { (it.parent as ViewGroup).removeView(it) }; bar = null }
+
+    /** The control bar under the ☰ button; tap ☰ again to close it. */
     private fun showMenu(anchor: View) {
-        PopupMenu(this, anchor).apply {
-            menu.add("Reset window size").setOnMenuItemClickListener { resetSize(); true }
-            menu.add("Connections").setOnMenuItemClickListener { showConnections(); true }
-            val sounds = menu.addSubMenu("Sound")
-            listOf("Computer only", "Quest only", "Quest and computer").forEachIndexed { mode, name ->
-                sounds.add((if (mode == sound) "✓ " else "") + name).setOnMenuItemClickListener {
-                    sound = mode
-                    connection.chooseSound(mode)
-                    true
-                }
-            }
-            menu.add("New window").setOnMenuItemClickListener {
+        if (bar != null) return hideBar()
+        val sounds = listOf("Sound: computer", "Sound: Quest", "Sound: both")
+        val row = LinearLayout(this)
+        listOf(
+            pill("Connections") { hideBar(); showConnections() },
+            pill(sounds[sound]) { sound = (sound + 1) % 3; connection.chooseSound(sound); it.text = sounds[sound] },
+            pill("New window") {
+                hideBar()
                 val free = freePort()
-                if (free == null) Toast.makeText(this@MainActivity, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
-                else open(free, null, choose = true)
-                true
-            }
-        }.show()
+                if (free == null) Toast.makeText(this, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
+                else open(free, null)
+            },
+            pill("Reset size") { hideBar(); resetSize() },
+            pill("Stats") { hideBar(); toggleStats() },
+        ).forEach { row.addView(it, LinearLayout.LayoutParams(-2, -2).apply { setMargins(8, 0, 8, 0) }) }
+        val params = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = 72 }
+        (anchor.parent as ViewGroup).addView(row, params)
+        bar = row
+    }
+
+    private fun toggleStats() {
+        val old = statsView
+        if (old != null) {
+            ui.removeCallbacks(statsTick)
+            (old.parent as ViewGroup).removeView(old)
+            statsView = null
+            return
+        }
+        val view = pill(connection.stats) { toggleStats() }
+        (window.decorView as ViewGroup).addView(view, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
+        statsView = view
+        ui.post(statsTick)
+    }
+
+    /** Thumbstick scrolls the computer under the pointer. */
+    override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        if (e.actionMasked != MotionEvent.ACTION_SCROLL || v == 0f) return super.dispatchGenericMotionEvent(e)
+        val area = window.decorView
+        connection.scroll(e.x / area.width, e.y / area.height, if (v > 0) 1 else -1)
+        return true
     }
 
     private fun open(newPort: Int, options: ActivityOptions?, choose: Boolean = false) {

@@ -63,3 +63,7 @@ pub fn mouse(index: usize, action: u8, x: u16, y: u16) {
         match action { 0 => mouse_event(2, 0, 0, 0, 0), 2 | 3 => mouse_event(4, 0, 0, 0, 0), _ => {} }
     }
 }
+
+pub fn wheel(steps: i8) {
+    unsafe { mouse_event(0x0800, 0, 0, (steps as i32 * 120) as u32, 0) }
+}

@@ -165,6 +165,10 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
                 let out = out.clone();
                 sound.set(p[0], move |pcm| send(&out, 0x87, &[pcm]).is_ok());
             }
+            (8, 5) => {
+                win::mouse(pick.0, 1, at(0), at(2));
+                win::wheel(p[4] as i8);
+            }
             (5, 8) => send(&out, 0x85, &[&p])?,
             _ => {}
         }
