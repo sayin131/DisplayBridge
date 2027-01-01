@@ -31,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.ImageView
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -50,6 +51,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var jpeg: ImageView
     private lateinit var status: TextView
     private var sound = 0
+    private var fit = 0 // 0 stretch, 1 crop to fill, 2 keep shape
 
     private companion object {
         const val WINDOWS = 16
@@ -103,6 +105,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         port = intent.getIntExtra("port", 0).takeIf { it != 0 } ?: freePort() ?: Protocol.DEFAULT_PORT
         openPorts.add(port)
         current = intent.getStringExtra("conn") ?: prefs().getString("last", "")!!
+        fit = prefs().getInt("fit", 0)
         decoder = VideoDecoder { connection.send(Protocol.keyframeRequest()) }
         this.jpeg = jpeg
         pending = intent.getBooleanExtra("choose", false) || !prefs().contains("last")
@@ -266,6 +269,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (free == null) Toast.makeText(this, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
                 else open(free, null)
             }
+            val fits = listOf("Stretch to fill", "Crop to fill", "Keep shape (may show bars)")
+            list.card("Screen fit", fits[fit]) {
+                fit = (fit + 1) % 3
+                prefs().edit().putInt("fit", fit).apply()
+                layoutVideo()
+                openPanel(false)
+            }
             list.card("Reset size", "Reopen at the starting size") { hideBar(); resetSize() }
             list.card("Statistics", if (statsView == null) "Off" else "On") { toggleStats(); openPanel(false) }
         }
@@ -298,8 +308,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
         val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
         if (bar != null || e.actionMasked != MotionEvent.ACTION_SCROLL || v == 0f) return super.dispatchGenericMotionEvent(e)
-        val area = window.decorView
-        connection.scroll(e.x / area.width, e.y / area.height, if (v > 0) 1 else -1)
+        val x = ((e.x - view.left) / view.width).coerceIn(0f, 1f) // position on the picture
+        val y = ((e.y - view.top) / view.height).coerceIn(0f, 1f)
+        connection.scroll(x, y, if (v > 0) 1 else -1)
         return true
     }
 
@@ -388,9 +399,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val (sw, sh) = streamSize
         val (ww, wh) = currentSize()
         if (sw == 0 || sh == 0) return
-        val scale = min(ww.toFloat() / sw, wh.toFloat() / sh)
-        val w = (sw * scale).roundToInt()
-        val h = (sh * scale).roundToInt()
+        val sx = ww.toFloat() / sw
+        val sy = wh.toFloat() / sh
+        val scale = if (fit == 1) max(sx, sy) else min(sx, sy)
+        val w = if (fit == 0) ww else (sw * scale).roundToInt()
+        val h = if (fit == 0) wh else (sh * scale).roundToInt()
+        jpeg.scaleType = listOf(ImageView.ScaleType.FIT_XY, ImageView.ScaleType.CENTER_CROP, ImageView.ScaleType.FIT_CENTER)[fit]
         val lp = view.layoutParams as FrameLayout.LayoutParams
         if (lp.width != w || lp.height != h) {
             view.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
