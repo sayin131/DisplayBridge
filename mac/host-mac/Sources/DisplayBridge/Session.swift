@@ -21,6 +21,7 @@ final class Session: ServerDelegate {
     private var connected = false
 
     private let key: String
+    private let audio = SystemAudio()
     let slot: Int
     private var asked = false
     var onNewWindow: (() -> Void)?
@@ -62,7 +63,7 @@ final class Session: ServerDelegate {
     func shutdown() {
         if server.hasClient { server.send(encodeMessage(.bye)) }
         let done = DispatchSemaphore(value: 0)
-        queue.async { [self] in stopStream(); done.signal() }
+        queue.async { [self] in stopStream(); audio.set(0, server: server); done.signal() }
         _ = done.wait(timeout: .now() + 2)
         let flushed = DispatchSemaphore(value: 0)
         DispatchQueue.global().async { [server] in server.flush(); flushed.signal() }
@@ -88,6 +89,7 @@ final class Session: ServerDelegate {
         queue.async { [self] in
             connected = false
             stopStream()
+            audio.set(0, server: server)
             let work = DispatchWorkItem { [self] in
                 guard !connected else { return }
                 asked = false
@@ -103,6 +105,7 @@ final class Session: ServerDelegate {
         switch message {
         case .touch(let t): if activeID != 0 { injector?.handle(t, displayID: activeID) }
         case .ping(let t): server.send(pongMessage(t))
+        case .sound(let mode): queue.async { [self] in audio.set(mode, server: server) }
         case .keyframeRequest:
             queue.async { [self] in
                 Log.info("keyframe requested by phone")

@@ -46,6 +46,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var current = "" // this window's computer; blank means USB
     private lateinit var jpeg: ImageView
     private lateinit var status: TextView
+    private var sound = 0
 
     private companion object {
         const val WINDOWS = 16
@@ -117,6 +118,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         connection = Connection(port, host, saved.getOrNull(2) ?: "", decoder, ::screenInfo,
             { message -> ui.post { status.text = message; status.visibility = View.VISIBLE } },
             { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
+        connection.sound = sound
         if (started && !pending) connection.start()
     }
 
@@ -194,6 +196,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         PopupMenu(this, anchor).apply {
             menu.add("Reset window size").setOnMenuItemClickListener { resetSize(); true }
             menu.add("Connections").setOnMenuItemClickListener { showConnections(); true }
+            val sounds = menu.addSubMenu("Sound")
+            listOf("Computer only", "Quest only", "Quest and computer").forEachIndexed { mode, name ->
+                sounds.add((if (mode == sound) "✓ " else "") + name).setOnMenuItemClickListener {
+                    sound = mode
+                    connection.chooseSound(mode)
+                    true
+                }
+            }
             menu.add("New window").setOnMenuItemClickListener {
                 val free = freePort()
                 if (free == null) Toast.makeText(this@MainActivity, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()

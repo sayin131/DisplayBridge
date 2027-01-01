@@ -1,6 +1,8 @@
 package io.github.sayin131.displaybridge
 
 import android.graphics.Bitmap
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.graphics.BitmapFactory
 import android.util.Base64
 import org.json.JSONObject
@@ -33,6 +35,21 @@ class Connection(
     private val onStreamSize: (Int, Int) -> Unit,
 ) {
     @Volatile private var windows = false
+    @Volatile var sound = 0 // 0 computer, 1 Quest, 2 both
+    private var speaker: AudioTrack? = null
+
+    private fun soundMessage() = byteArrayOf(7, 0, 0, 0, 1, sound.toByte())
+    fun chooseSound(mode: Int) { sound = mode; send(soundMessage()) }
+
+    private fun play(pcm: ByteArray) {
+        val track = speaker ?: AudioTrack.Builder()
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+            .setBufferSizeInBytes(48000 * 4 / 10) // 100 ms
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build().also { it.play(); speaker = it }
+        track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING) // never stall the video
+    }
     @Volatile private var running = true
     @Volatile private var socket: Socket? = null
     @Volatile private var out: OutputStream? = null
@@ -98,6 +115,7 @@ class Connection(
                 val info = screenInfo()
                 send(Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask))
                 Log.i(Protocol.TAG, "connected; HELLO ${info.width}x${info.height} ${info.dpi}dpi ${info.maxFps}fps codecs=${info.codecMask}")
+                if (sound != 0) send(soundMessage())
                 waitingLogged = false
                 handleMessages(input)
                 }
@@ -111,6 +129,8 @@ class Connection(
             } finally {
                 closeSocket()
                 decoder.reset()
+                speaker?.release()
+                speaker = null
                 onJpeg(null)
             }
             if (running) SystemClock.sleep(1000)
@@ -194,6 +214,7 @@ class Connection(
                         statsStart = now
                     }
                 }
+                0x87 -> if (sound != 0) play(payload)
                 Protocol.PONG -> {
                     val sent = java.nio.ByteBuffer.wrap(payload).long
                     val rttMs = (SystemClock.elapsedRealtimeNanos() / 1000 - sent) / 1000.0

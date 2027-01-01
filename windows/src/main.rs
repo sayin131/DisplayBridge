@@ -1,5 +1,6 @@
 //! Windows host for DisplayBridge: ffmpeg captures and hardware-encodes, this relays to the Quest.
 #![windows_subsystem = "windows"] // no console: it lives in the system tray
+mod audio;
 mod tray;
 mod win;
 use std::os::windows::process::CommandExt;
@@ -144,6 +145,7 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
     // Wi-Fi cannot carry what the cable can: extra data queues up and shows as lag
     let rate = if input.peer_addr()?.ip().is_loopback() { "30M" } else { "10M" };
     let out: Out = Arc::new(Mutex::new(input.try_clone()?));
+    let mut sound = audio::Sound::default(); // stops and unmutes when this window disconnects
     loop {
         let mut head = [0u8; 5];
         input.read_exact(&mut head)?;
@@ -159,6 +161,10 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
                 *stream = Some(start(&out, encoder, pick, at(i) as u32, at(i + 2) as u32, rate)?);
             }
             (3, 7) => win::mouse(pick.0, p[0], at(3), at(5)),
+            (7, 1) => {
+                let out = out.clone();
+                sound.set(p[0], move |pcm| send(&out, 0x87, &[pcm]).is_ok());
+            }
             (5, 8) => send(&out, 0x85, &[&p])?,
             _ => {}
         }
