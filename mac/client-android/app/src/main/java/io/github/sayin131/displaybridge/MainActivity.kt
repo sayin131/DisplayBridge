@@ -28,6 +28,8 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.ImageView
 import kotlin.math.min
 import kotlin.math.roundToInt
