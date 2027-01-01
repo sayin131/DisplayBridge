@@ -28,6 +28,7 @@ class Connection(
     private val code: String,
     private val decoder: VideoDecoder,
     private val screenInfo: () -> ScreenInfo,
+    private val onStatus: (String) -> Unit,
     private val onJpeg: (Bitmap?) -> Unit,
     private val onStreamSize: (Int, Int) -> Unit,
 ) {
@@ -101,6 +102,10 @@ class Connection(
                 handleMessages(input)
                 }
             } catch (e: IOException) {
+                if (!windows && running) {
+                    val link = if (host == "127.0.0.1") "USB" else "Wi-Fi $host"
+                    onStatus("Waiting for the computer ($link, port $port)\n${e.message ?: "connection closed"}")
+                }
                 if (!waitingLogged) Log.i(Protocol.TAG, "waiting for host (${e.message ?: e.javaClass.simpleName})")
                 waitingLogged = true
             } finally {

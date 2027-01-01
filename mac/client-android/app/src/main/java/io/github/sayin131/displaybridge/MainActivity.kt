@@ -45,6 +45,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var port = 0
     private var current = "" // this window's computer; blank means USB
     private lateinit var jpeg: ImageView
+    private lateinit var status: TextView
 
     private companion object {
         const val WINDOWS = 16
@@ -74,6 +75,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setPadding(28, 4, 28, 4)
             setOnClickListener { showMenu(it) }
         }
+        status = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            text = "Point at the top centre, then ☰ → Connections"
+        }
+        root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.addView(menu, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         menu.alpha = 0f // invisible until the pointer is over it
         menu.minWidth = 200
@@ -107,6 +115,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val saved = current.split("|")
         val host = saved.getOrNull(1) ?: "127.0.0.1"
         connection = Connection(port, host, saved.getOrNull(2) ?: "", decoder, ::screenInfo,
+            { message -> ui.post { status.text = message; status.visibility = View.VISIBLE } },
             { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
         if (started && !pending) connection.start()
     }
@@ -142,7 +151,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 i == list.size + new.size + 1 -> showConnections()
                 else -> { prefs().edit().clear().apply(); use("") }
             }
-        }.show()
+        }.setOnCancelListener { if (pending) use(current) }.show()
     }
 
     private fun save(name: String, ip: String, key: String) {
@@ -270,6 +279,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun onStreamSize(w: Int, h: Int) {
         streamSize = w to h
+        status.visibility = View.GONE
         layoutVideo()
     }
 
