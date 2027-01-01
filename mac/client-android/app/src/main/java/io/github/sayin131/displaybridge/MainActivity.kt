@@ -125,36 +125,37 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun prefs() = getSharedPreferences("devices", MODE_PRIVATE)
     private fun saved() = prefs().getStringSet("list", emptySet())!!.sorted()
-    private fun use(entry: String) { pending = false; current = entry; prefs().edit().putString("last", entry).apply(); connect() }
+    private fun use(entry: String) { pending = false; hideBarOnly(); current = entry; prefs().edit().putString("last", entry).apply(); connect() }
 
     private fun showConnections() {
-        Toast.makeText(this, "Looking for computers…", Toast.LENGTH_SHORT).show()
+        openPanel(computers = true).card("Searching…", "Looking for computers on your network") {}
         Thread {
             val found = Discovery.find()
-            ui.post { if (!isFinishing && !isDestroyed) listConnections(found) }
+            ui.post { if (!isFinishing && !isDestroyed && bar != null) listConnections(found) }
         }.start()
     }
 
     private fun listConnections(found: Map<String, String>) {
-        val last = current
-        val list = saved()
-        val new = found.keys.filter { name -> list.none { it.split("|")[0] == name } }
-        val names = listOf("Wired (USB)" + if (last == "") "  ✓" else "") +
-            list.map { val n = it.split("|")[0]; n + (if (n in found) " - online" else " - not found") + if (it == last) "  ✓" else "" } +
-            new.map { "Connect to $it" } +
-            listOf("Search again", "Forget all computers")
-        AlertDialog.Builder(this).setTitle("Connect to").setItems(names.toTypedArray()) { _, i ->
-            when {
-                i == 0 -> use("")
-                i <= list.size -> {
-                    val (name, ip, key) = list[i - 1].split("|")
-                    save(name, found[name] ?: ip, key)
-                }
-                i <= list.size + new.size -> new[i - list.size - 1].let { pair(it, found.getValue(it)) }
-                i == list.size + new.size + 1 -> showConnections()
-                else -> { prefs().edit().clear().apply(); use("") }
+        val list = openPanel(computers = true)
+        val saved = saved()
+        fun mark(entry: String) = if (entry == current) "  ✓" else ""
+        list.card("Wired (USB)" + mark(""), "Type-C cable") { use("") }
+        saved.forEach { entry ->
+            val (name, ip, key) = entry.split("|")
+            list.card(name + mark(entry), if (name in found) "Online · Wi-Fi" else "Not found") {
+                save(name, found[name] ?: ip, key)
             }
-        }.setOnCancelListener { if (pending) use(current) }.show()
+        }
+        found.filterKeys { name -> saved.none { it.split("|")[0] == name } }.forEach { (name, ip) ->
+            list.card(name, "New · tap to pair") { hideBarOnly(); pair(name, ip) }
+        }
+        list.card("Search again", "Both devices on the same network") { showConnections() }
+        list.card("Forget all computers", "Removes saved pairings") { prefs().edit().clear().apply(); use("") }
+    }
+
+    private fun hideBarOnly() {
+        bar?.let { (it.parent as ViewGroup).removeView(it) }
+        bar = null
     }
 
     private fun save(name: String, ip: String, key: String) {
@@ -193,7 +194,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun freePort() = (0 until WINDOWS).map { Protocol.DEFAULT_PORT + it }.firstOrNull { it !in openPorts }
 
-    private var bar: LinearLayout? = null
+    private var bar: View? = null
     private var statsView: TextView? = null
     private val statsTick: Runnable = Runnable {
         statsView?.text = connection.stats
@@ -215,28 +216,66 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setOnClickListener { action(this) }
     }
 
-    private fun hideBar() { bar?.let { (it.parent as ViewGroup).removeView(it) }; bar = null }
+    private fun hideBar() {
+        bar?.let { (it.parent as ViewGroup).removeView(it) }
+        bar = null
+        if (pending) use(current) // closed without choosing: keep the last connection
+    }
 
-    /** The control bar under the ☰ button; tap ☰ again to close it. */
     private fun showMenu(anchor: View) {
-        if (bar != null) return hideBar()
-        val sounds = listOf("Sound: computer", "Sound: Quest", "Sound: both")
-        val row = LinearLayout(this)
+        if (bar != null) hideBar() else openPanel(computers = false)
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun LinearLayout.card(title: String, detail: String, action: () -> Unit) {
+        val view = pill("$title\n$detail") { action() }.apply { gravity = Gravity.START }
+        addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 14 })
+    }
+
+    /** The dashboard: header, two tabs and a list of large cards. Returns the list. */
+    private fun openPanel(computers: Boolean): LinearLayout {
+        bar?.let { (it.parent as ViewGroup).removeView(it) }
+        val page = column().apply { setPadding(48, 96, 48, 48) }
+        page.addView(TextView(this).apply {
+            text = "DisplayBridge"
+            textSize = 26f
+            setTextColor(Color.WHITE)
+        })
+        page.addView(TextView(this).apply {
+            text = connection.stats
+            setTextColor(0xFF40E0D0.toInt())
+        })
+        val tabs = LinearLayout(this)
         listOf(
-            pill("Connections") { hideBar(); showConnections() },
-            pill(sounds[sound]) { sound = (sound + 1) % 3; connection.chooseSound(sound); it.text = sounds[sound] },
-            pill("New window") {
+            pill((if (computers) "● " else "") + "Computers") { showConnections() },
+            pill((if (computers) "" else "● ") + "Controls") { openPanel(computers = false) },
+            pill("Close") { hideBar() },
+        ).forEach { tabs.addView(it, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 20, 16, 6) }) }
+        page.addView(tabs)
+        val list = column()
+        page.addView(list)
+        if (!computers) {
+            val sounds = listOf("Computer only", "Quest only", "Quest and computer")
+            list.card("Sound", sounds[sound]) { sound = (sound + 1) % 3; connection.chooseSound(sound); openPanel(false) }
+            list.card("New window", "Show another screen or computer") {
                 hideBar()
                 val free = freePort()
                 if (free == null) Toast.makeText(this, "Maximum $WINDOWS windows", Toast.LENGTH_SHORT).show()
                 else open(free, null)
-            },
-            pill("Reset size") { hideBar(); resetSize() },
-            pill("Stats") { hideBar(); toggleStats() },
-        ).forEach { row.addView(it, LinearLayout.LayoutParams(-2, -2).apply { setMargins(8, 0, 8, 0) }) }
-        val params = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = 72 }
-        (anchor.parent as ViewGroup).addView(row, params)
-        bar = row
+            }
+            list.card("Reset size", "Reopen at the starting size") { hideBar(); resetSize() }
+            list.card("Statistics", if (statsView == null) "Off" else "On") { toggleStats(); openPanel(false) }
+        }
+        val scroller = ScrollView(this).apply {
+            setBackgroundColor(0xF20D1224.toInt())
+            isClickable = true // keeps clicks from reaching the computer
+            addView(page)
+        }
+        val root = window.decorView as ViewGroup
+        root.addView(scroller, FrameLayout.LayoutParams(-1, -1))
+        bar = scroller
+        return list
     }
 
     private fun toggleStats() {
@@ -256,7 +295,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** Thumbstick scrolls the computer under the pointer. */
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
         val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        if (e.actionMasked != MotionEvent.ACTION_SCROLL || v == 0f) return super.dispatchGenericMotionEvent(e)
+        if (bar != null || e.actionMasked != MotionEvent.ACTION_SCROLL || v == 0f) return super.dispatchGenericMotionEvent(e)
         val area = window.decorView
         connection.scroll(e.x / area.width, e.y / area.height, if (v > 0) 1 else -1)
         return true
