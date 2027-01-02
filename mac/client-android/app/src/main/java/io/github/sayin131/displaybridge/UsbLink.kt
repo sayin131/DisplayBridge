@@ -40,7 +40,7 @@ object UsbLink {
     fun connect(port: Int): Socket = try {
         open(port)
     } catch (e: java.net.SocketTimeoutException) {
-        throw IOException("no reply from the Mac over the cable. Is DisplayBridge open on it?")
+        throw IOException("no reply from the computer over the cable. Is DisplayBridge open on it?")
     } catch (e: RuntimeException) { // an interface that vanished mid-way must not crash the app
         throw IOException("USB network unavailable: ${e.message}")
     }

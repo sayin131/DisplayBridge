@@ -164,7 +164,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 save(name, found[name] ?: ip, key)
             }
             val cable = "$name|usbnet|$key"
-            list.card("$name by cable" + mark(cable), "USB-C without ADB · Mac only, experimental") { use(cable) }
+            list.card("$name by cable" + mark(cable), "USB-C without ADB · experimental") { use(cable) }
         }
         found.filterKeys { name -> saved.none { it.split("|")[0] == name } }.forEach { (name, ip) ->
             list.card(name, "New · tap to pair") { hideBarOnly(); pair(name, ip) }

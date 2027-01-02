@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"] // no console: it lives in the system tray
 mod audio;
 mod tray;
+mod usblink;
 mod win;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -19,6 +20,7 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const MAIN: usize = usize::MAX; // "show the main screen"
 static WIFI: AtomicBool = AtomicBool::new(false);
 static FIT: AtomicBool = AtomicBool::new(false);
+static AUTOLAUNCH: AtomicBool = AtomicBool::new(false);
 static PICK: [AtomicUsize; 16] = [const { AtomicUsize::new(MAIN) }; 16];
 static CLIENTS: Mutex<[Option<TcpStream>; 16]> = Mutex::new([const { None }; 16]);
 
@@ -214,6 +216,25 @@ fn drop_client(window: usize) {
     if let Some(c) = &CLIENTS.lock().unwrap()[window] { let _ = c.shutdown(std::net::Shutdown::Both); }
 }
 
+fn save_settings() {
+    let saved = format!("{} {} {}", WIFI.load(SeqCst), FIT.load(SeqCst), AUTOLAUNCH.load(SeqCst));
+    let _ = std::fs::write(data_file("DisplayBridge.settings"), saved);
+}
+
+/// Opens the Quest app when the headset is plugged in (the idea comes from ALVR's wired mode).
+fn watch_for_quest() {
+    let run = |args: &[&str]| quiet("adb").args(args).status().map(|s| s.success()).unwrap_or(false);
+    let mut was_there = false;
+    loop {
+        let there = run(&["get-state"]);
+        if there && !was_there && AUTOLAUNCH.load(SeqCst) {
+            run(&["shell", "am", "start", "-n", "io.github.sayin131.displaybridge/.MainActivity"]);
+        }
+        was_there = there;
+        thread::sleep(Duration::from_secs(3));
+    }
+}
+
 fn menu() -> Vec<tray::Item> {
     use tray::Item::{Action, Separator, Sub};
     let mut items = Vec::new();
@@ -230,6 +251,7 @@ fn menu() -> Vec<tray::Item> {
     }
     items.push(Separator);
     items.push(Action(2, "Fit extra screens to the Quest window".into(), FIT.load(SeqCst)));
+    items.push(Action(4, "Open on Quest when plugged in (ADB)".into(), AUTOLAUNCH.load(SeqCst)));
     items.push(Action(1, "Allow Wi-Fi connections".into(), WIFI.load(SeqCst)));
     items.push(Separator);
     items.push(Action(3, "Quit DisplayBridge".into(), false));
@@ -241,11 +263,11 @@ fn picked(id: u32) {
         1 | 2 => {
             let flag = if id == 1 { &WIFI } else { &FIT };
             flag.fetch_xor(true, SeqCst);
-            let saved = format!("{} {}", WIFI.load(SeqCst), FIT.load(SeqCst));
-            let _ = std::fs::write(data_file("DisplayBridge.settings"), saved);
+            save_settings();
             (0..16).for_each(drop_client);
         }
         3 => std::process::exit(0),
+        4 => { AUTOLAUNCH.fetch_xor(true, SeqCst); save_settings(); }
         id if id >= 1000 => {
             let (window, screen) = ((id as usize - 1000) / 100, (id as usize - 1000) % 100);
             PICK[window].store(screen, SeqCst);
@@ -341,6 +363,7 @@ fn main() -> io::Result<()> {
     let mut flags = saved.split_whitespace();
     WIFI.store(flags.next() == Some("true"), SeqCst);
     FIT.store(flags.next() == Some("true"), SeqCst);
+    AUTOLAUNCH.store(flags.next() == Some("true"), SeqCst);
     for tool in ["ffmpeg", "adb"] {
         if quiet(tool).arg("-version").status().is_err() {
             thread::spawn(move || tray::message(&format!("{tool} was not found. Install it, add it to PATH and restart DisplayBridge.")));
@@ -365,6 +388,8 @@ fn main() -> io::Result<()> {
         }
         thread::sleep(Duration::from_secs(5));
     });
+    usblink::start(code.clone(), log);
+    thread::spawn(watch_for_quest);
     tray::run(menu, picked);
     Ok(())
 }
