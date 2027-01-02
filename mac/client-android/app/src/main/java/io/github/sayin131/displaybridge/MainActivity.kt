@@ -125,7 +125,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             { message -> ui.post { status.text = message; status.visibility = View.VISIBLE } },
             { bmp -> ui.post { jpeg.setImageBitmap(bmp) } }) { w, h -> ui.post { onStreamSize(w, h) } }
         connection.sound = sound
+        applyPicture()
         if (started && !pending) connection.start()
+    }
+
+    private val qualities = listOf("Low" to 8, "Balanced" to 20, "High" to 40)
+
+    private fun applyPicture() = connection.configure(
+        qualities[prefs().getInt("quality", 1)].second, prefs().getInt("fps", 60), prefs().getBoolean("adaptive", true))
+
+    private fun change(edit: android.content.SharedPreferences.Editor.() -> Unit) {
+        prefs().edit().apply(edit).apply()
+        applyPicture()
+        openPanel(false)
     }
 
     private fun prefs() = getSharedPreferences("devices", MODE_PRIVATE)
@@ -275,6 +287,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 prefs().edit().putInt("fit", fit).apply()
                 layoutVideo()
                 openPanel(false)
+            }
+            val quality = prefs().getInt("quality", 1)
+            list.card("Quality", "${qualities[quality].first} · up to ${qualities[quality].second} Mbit/s") {
+                change { putInt("quality", (quality + 1) % 3) }
+            }
+            val rate = prefs().getInt("fps", 60)
+            list.card("Frame rate", "$rate fps") {
+                change { putInt("fps", when (rate) { 60 -> 72; 72 -> 90; else -> 60 }) }
+            }
+            val adaptive = prefs().getBoolean("adaptive", true)
+            list.card("Adaptive bitrate", if (adaptive) "On · lowers quality instead of lagging" else "Off") {
+                change { putBoolean("adaptive", !adaptive) }
             }
             list.card("Reset size", "Reopen at the starting size") { hideBar(); resetSize() }
             list.card("Statistics", if (statsView == null) "Off" else "On") { toggleStats(); openPanel(false) }

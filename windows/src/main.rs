@@ -104,7 +104,7 @@ impl Stream {
     }
 }
 
-fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32, rate: &str) -> io::Result<Stream> {
+fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32, mbit: u32, fps: u32) -> io::Result<Stream> {
     let monitor = win::screen(pick.0).ok_or_else(|| io::Error::other("the chosen screen is gone"))?;
     let (limit_w, limit_h) = (w, h);
     if pick.1 {
@@ -128,11 +128,13 @@ fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32, rate: &str) -> 
     let errors = std::fs::File::create(data_file("DisplayBridge-ffmpeg.log"))?;
     let mut child = quiet("ffmpeg")
         .args(["-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!("ddagrab=output_idx={}:framerate=60", pick.0))
+        .arg(format!("ddagrab=output_idx={}:framerate={fps}", pick.0))
         .arg("-vf").arg(format!("hwdownload,format=bgra,scale={w}:{h},format=nv12"))
         .args(["-c:v", encoder])
         .args(tune)
-        .args(["-b:v", rate, "-maxrate", rate, "-bufsize", "2M", "-g", "60", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
+        .args(["-b:v", &format!("{mbit}M"), "-maxrate", &format!("{mbit}M"), "-bufsize", &format!("{}k", mbit * 100),
+            // a full frame only every 10 s; the Quest asks when it needs one sooner
+            "-g", &(fps * 10).to_string(), "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"])
         .stdout(Stdio::piped()).stderr(errors).spawn()?;
     let video = child.stdout.take().unwrap();
     let out = out.clone();
@@ -142,8 +144,9 @@ fn start(out: &Out, encoder: &str, pick: Choice, w: u32, h: u32, rate: &str) -> 
 
 fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<Stream>) -> io::Result<()> {
     input.set_nodelay(true)?;
-    // Wi-Fi cannot carry what the cable can: extra data queues up and shows as lag
-    let rate = if input.peer_addr()?.ip().is_loopback() { "30M" } else { "10M" };
+    let (mut mbit, mut fps) = (20, 60); // until the Quest says otherwise
+    let mut size = None;
+    let mut started = Instant::now();
     let out: Out = Arc::new(Mutex::new(input.try_clone()?));
     let mut sound = audio::Sound::default(); // stops and unmutes when this window disconnects
     loop {
@@ -157,8 +160,29 @@ fn serve(mut input: TcpStream, encoder: &str, pick: Choice, stream: &mut Option<
         match (head[0], len) {
             (1, 10) | (2, 6) => {
                 let i = if head[0] == 1 { 2 } else { 0 };
+                let (w, h) = (at(i) as u32, at(i + 2) as u32);
+                size = Some((w, h));
                 if let Some(s) = stream.take() { s.stop(); }
-                *stream = Some(start(&out, encoder, pick, at(i) as u32, at(i + 2) as u32, rate)?);
+                *stream = Some(start(&out, encoder, pick, w, h, mbit, fps)?);
+                started = Instant::now();
+            }
+            (9, 2) => {
+                let new = ((p[0] as u32).clamp(3, 100), (p[1] as u32).clamp(30, 90));
+                if new != (mbit, fps) {
+                    (mbit, fps) = new;
+                    // ffmpeg cannot change these while running, so restart it
+                    if let (Some((w, h)), Some(s)) = (size, stream.take()) {
+                        s.stop();
+                        *stream = Some(start(&out, encoder, pick, w, h, mbit, fps)?);
+                    }
+                }
+            }
+            (4, 0) if started.elapsed() > Duration::from_secs(1) => {
+                if let (Some((w, h)), Some(s)) = (size, stream.take()) {
+                    s.stop();
+                    *stream = Some(start(&out, encoder, pick, w, h, mbit, fps)?);
+                    started = Instant::now();
+                }
             }
             (3, 7) => win::mouse(pick.0, p[0], at(3), at(5)),
             (7, 1) => {

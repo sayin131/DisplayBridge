@@ -16,6 +16,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
 
 /** What the phone tells the Mac in HELLO. Read fresh on every connect. */
 class ScreenInfo(val width: Int, val height: Int, val dpi: Int, val maxFps: Int, val codecMask: Int)
@@ -40,6 +42,47 @@ class Connection(
 
     private fun soundMessage() = byteArrayOf(7, 0, 0, 0, 1, sound.toByte())
     @Volatile var stats = "Not connected"
+
+    // Picture settings: the computer is told a bitrate and a frame rate (message type 9)
+    @Volatile private var maxMbit = 20
+    @Volatile private var mbit = 20
+    @Volatile private var fps = 60
+    @Volatile private var adaptive = true
+    private var bestRtt = 1000.0
+    private var slow = 0
+    private var fast = 0
+    private var changedAt = 0L
+
+    private fun settingsMessage() = byteArrayOf(9, 0, 0, 0, 2, mbit.toByte(), fps.toByte())
+
+    fun configure(maxMbit: Int, fps: Int, adaptive: Boolean) {
+        this.maxMbit = maxMbit
+        this.mbit = maxMbit
+        this.fps = fps
+        this.adaptive = adaptive
+        send(settingsMessage())
+    }
+
+    /** Lowers the bitrate when replies queue up behind video, and raises it again slowly. */
+    private fun adapt(rtt: Double) {
+        bestRtt = min(bestRtt, rtt)
+        if (!adaptive) return
+        slow = if (rtt > bestRtt + 60) slow + 1 else 0
+        fast = if (rtt < bestRtt + 25) fast + 1 else 0
+        val now = SystemClock.elapsedRealtime()
+        if (now - changedAt < 5000) return // each change costs Windows a short restart
+        val next = when {
+            slow >= 2 -> max(3, mbit * 7 / 10)
+            fast >= 10 -> min(maxMbit, mbit + max(1, mbit / 5))
+            else -> return
+        }
+        slow = 0
+        fast = 0
+        if (next == mbit) return
+        mbit = next
+        changedAt = now
+        send(settingsMessage())
+    }
     fun scroll(x: Float, y: Float, steps: Int) {
         val px = (x.coerceIn(0f, 1f) * 65535).toInt()
         val py = (y.coerceIn(0f, 1f) * 65535).toInt()
@@ -120,6 +163,9 @@ class Connection(
                 out = stream
                 if (windows) windowsSession(input) else {
                 val info = screenInfo()
+                mbit = maxMbit
+                bestRtt = 1000.0
+                send(settingsMessage()) // before HELLO, so the first stream uses it
                 send(Protocol.hello(info.width, info.height, info.dpi, info.maxFps, info.codecMask))
                 Log.i(Protocol.TAG, "connected; HELLO ${info.width}x${info.height} ${info.dpi}dpi ${info.maxFps}fps codecs=${info.codecMask}")
                 if (sound != 0) send(soundMessage())
@@ -220,7 +266,7 @@ class Connection(
                     val now = SystemClock.elapsedRealtime()
                     if (now - statsStart >= 1000) {
                         val seconds = (now - statsStart) / 1000.0
-                        stats = "%.0f fps  ·  %.1f Mbit/s  ·  %.0f ms round trip".format(frames / seconds, bytes * 8 / seconds / 1e6, rtt)
+                        stats = "%.0f fps  ·  %.1f Mbit/s  ·  %.0f ms round trip  ·  limit %d Mbit/s".format(frames / seconds, bytes * 8 / seconds / 1e6, rtt, mbit)
                         frames = 0
                         bytes = 0
                         statsStart = now
@@ -231,6 +277,7 @@ class Connection(
                     val sent = java.nio.ByteBuffer.wrap(payload).long
                     val rttMs = (SystemClock.elapsedRealtimeNanos() / 1000 - sent) / 1000.0
                     rtt = rttMs
+                    adapt(rttMs)
                     Log.d(Protocol.TAG, "rtt ${"%.2f".format(rttMs)} ms")
                 }
                 Protocol.BYE -> throw IOException("host said BYE")

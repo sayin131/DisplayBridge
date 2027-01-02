@@ -38,12 +38,10 @@ final class Encoder {
             return nil
         }
         session = s
-        let bitrate = Int(bitrateMbps * 1_000_000)
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
-        set(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
-        set(kVTCompressionPropertyKey_DataRateLimits, [Double(bitrate) * 1.5 / 8, 1.0] as CFArray)
+        setBitrate(bitrateMbps)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, fps * 10 as CFNumber)
         set(kVTCompressionPropertyKey_ProfileLevel,
             codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
@@ -55,6 +53,12 @@ final class Encoder {
         guard let session else { return }
         let st = VTSessionSetProperty(session, key: key, value: value)
         if st != noErr { Log.info("encoder: property \(key) not accepted (\(st)), continuing") }
+    }
+
+    func setBitrate(_ mbps: Double) {
+        let bitrate = Int(mbps * 1_000_000)
+        set(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
+        set(kVTCompressionPropertyKey_DataRateLimits, [Double(bitrate) * 1.5 / 8, 1.0] as CFArray)
     }
 
     func requestKeyframe() { lock.lock(); forceKey = true; lock.unlock() }

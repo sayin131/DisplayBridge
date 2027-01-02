@@ -16,6 +16,9 @@ final class Session: ServerDelegate {
     private var codec = Codec.h264
     private var phoneSize = (width: 0, height: 0, dpi: 0)
     private var fps = 60
+    private var wantedFps = 60
+    private var maxFps = 60
+    private var mbit = 20.0
     private var removal: DispatchWorkItem?
     private var desktop = (width: 0, height: 0)
     private var connected = false
@@ -32,6 +35,8 @@ final class Session: ServerDelegate {
         key = slot == 0 ? "screen" : "screen\(slot)"
         self.config = config
         server = Server(port: config.port)
+        wantedFps = config.fps
+        mbit = config.bitrateMbps
         display = VirtualDisplay(name: config.name, hiDPI: config.hiDPI, scale: config.scale)
         injector = config.input ? InputInjector() : nil
         if !config.input { Log.info("touch input disabled (--no-input)") }
@@ -112,6 +117,7 @@ final class Session: ServerDelegate {
                 .post(tap: .cghidEventTap)
         case .ping(let t): server.send(pongMessage(t))
         case .sound(let mode): queue.async { [self] in audio.set(mode, server: server) }
+        case .settings(let m, let f): queue.async { [self] in settings(m, f) }
         case .keyframeRequest:
             queue.async { [self] in
                 Log.info("keyframe requested by phone")
@@ -148,6 +154,25 @@ final class Session: ServerDelegate {
         return onMain { display.resize(widthPx: want.width, heightPx: want.height, dpi: dpi) }
     }
 
+    /// Quality and frame rate chosen on the Quest. Bitrate changes apply without restarting.
+    private func settings(_ newMbit: Int, _ newFps: Int) {
+        mbit = Double(min(100, max(3, newMbit)))
+        encoder?.setBitrate(mbit)
+        let chosen = min(90, max(30, newFps))
+        guard chosen != wantedFps else { return }
+        wantedFps = chosen
+        guard connected, encoder != nil else { return } // HELLO will pick it up
+        stopStream()
+        fps = min(wantedFps, maxFps)
+        display.refreshRate = Double(fps)
+        if mirrorID == 0, display.displayID != 0 {
+            guard onMain({ display.resize(widthPx: desktop.width, heightPx: desktop.height, dpi: phoneSize.dpi) }) else {
+                return fatal("cannot change the frame rate")
+            }
+        }
+        startStream()
+    }
+
     private func hello(_ h: Hello) {
         Log.info("HELLO: protocol \(h.version), \(h.width)x\(h.height) px, \(h.dpi) dpi, max \(h.maxFps) fps, codecs \(h.codecMask & 2 != 0 ? "hevc+" : "")\(h.codecMask & 1 != 0 ? "h264" : "")")
         guard h.version == 1 else {
@@ -158,7 +183,9 @@ final class Session: ServerDelegate {
         }
         codec = (h.codecMask & 2 != 0 && config.codec != .h264) ? .hevc : .h264
         if config.codec == .hevc && h.codecMask & 2 == 0 { Log.info("phone has no HEVC decoder: using h264") }
-        fps = min(config.fps, h.maxFps > 0 ? h.maxFps : 60)
+        maxFps = h.maxFps > 0 ? h.maxFps : 60
+        fps = min(wantedFps, maxFps)
+        display.refreshRate = Double(fps)
         phoneSize = (h.width, h.height, h.dpi)
         guard fitDisplay(h.dpi) else { return fatal("cannot create virtual display") }
         startStream()
@@ -195,7 +222,7 @@ final class Session: ServerDelegate {
         let fit = min(1, limit.0 / size.0, limit.1 / size.1)
         size = (size.0 * fit, size.1 * fit)
         let w = Int(size.0) & ~1, h = Int(size.1) & ~1 // encoders want even sizes
-        guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: config.bitrateMbps) else {
+        guard let enc = Encoder(codec: codec, width: w, height: h, fps: fps, bitrateMbps: mbit) else {
             return fatal("cannot create \(codec.rawValue) encoder")
         }
         let hevc = codec == .hevc, codec = codec

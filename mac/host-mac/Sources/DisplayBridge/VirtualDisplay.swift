@@ -22,6 +22,7 @@ final class VirtualDisplay {
     private(set) var displayID: CGDirectDisplayID = 0
 
     var slot: UInt32 = 0 // each Quest window needs its own display serial
+    var refreshRate = 60.0
 
     init(name: String, hiDPI: Bool, scale: Double) {
         self.name = name
@@ -91,7 +92,7 @@ final class VirtualDisplay {
         let h = Int((Double(heightPx) / divisor).rounded())
         // Only the requested orientation: with both listed, macOS keeps the old one on rotation
         // and refuses to switch for a while (CGError 1001). Rotation re-applies settings.
-        s.modes = [CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: 60)]
+        s.modes = [CGVirtualDisplayMode(width: UInt(w), height: UInt(h), refreshRate: refreshRate)]
         guard display.apply(s) else { return false }
         Log.info("virtual display \(displayID) mode requested \(w)x\(h) pt (hiDPI=\(hiDPI), phone \(widthPx)x\(heightPx) px)")
         pendingMode = (w, h)

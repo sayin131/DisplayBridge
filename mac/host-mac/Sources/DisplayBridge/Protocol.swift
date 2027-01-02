@@ -2,7 +2,7 @@ import Foundation
 
 /// Wire protocol v1 (SPEC section 5): [u8 type][u32 length][payload], big-endian.
 enum MsgType: UInt8 {
-    case hello = 0x01, resize = 0x02, touch = 0x03, keyframeRequest = 0x04, ping = 0x05, sound = 0x07, scroll = 0x08
+    case hello = 0x01, resize = 0x02, touch = 0x03, keyframeRequest = 0x04, ping = 0x05, sound = 0x07, scroll = 0x08, settings = 0x09
     case config = 0x81, frame = 0x82, pong = 0x85, bye = 0x86
 }
 
@@ -17,6 +17,7 @@ enum Incoming {
     case ping(UInt64)
     case scroll(x: Int, y: Int, steps: Int)
     case sound(UInt8) // 0 computer, 1 Quest, 2 both
+    case settings(mbit: Int, fps: Int)
 }
 
 struct ProtocolError: Error, CustomStringConvertible { let description: String }
@@ -54,6 +55,7 @@ func parseIncoming(type: UInt8, payload: Data) throws -> Incoming {
     case .ping: return .ping(try r.u64())
     case .scroll: return .scroll(x: try r.u16(), y: try r.u16(), steps: Int(Int8(bitPattern: try r.u8())))
     case .sound: return .sound(try r.u8())
+    case .settings: return .settings(mbit: Int(try r.u8()), fps: Int(try r.u8()))
     default: throw ProtocolError(description: "unknown message type 0x\(String(type, radix: 16))")
     }
 }
