@@ -1,82 +1,86 @@
 # DisplayBridge
 
-Use a Meta Quest 3S as an extra monitor for a Mac or Windows PC, over USB-C or Wi-Fi.
-
-> **Status:** experimental. Basic use has been tried on a Quest 3S; many newer features are untested.
+Use a Meta Quest 3S as a screen for your Mac or Windows PC, over USB-C or Wi-Fi.
 
 ## Features
 
-- Wired (USB-C) or Wi-Fi, with saved computers
-- Extended display or mirroring of an existing screen
-- Up to 16 Quest windows (practical limit depends on your computer)
-- Picture shape and quality follow the Quest window size
-- Controller pointer works as a mouse
-- Hidden **☰** menu: point at the top centre of the window
+- Extended or mirrored displays, with several windows on the Quest
+- A different computer in each window (one over USB, others over Wi-Fi)
+- Automatic discovery on Wi-Fi, with a one-time pairing code
+- Computer sound on the Quest, the computer, or both
+- Pointer clicks, drag and thumbstick scrolling
+- Quality (Low, Balanced, High), 60/72/90 fps and adaptive bitrate
+- Screen fit: stretch, crop or keep shape
+- Live statistics
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/sayin131/DisplayBridge/releases/latest):
+Get these from the [latest release](https://github.com/sayin131/DisplayBridge/releases/latest). Update all three together.
 
 | File | For |
 |---|---|
-| `quest.apk` | Meta Quest 3S |
-| `DisplayBridge.dmg` | Mac (Apple Silicon, macOS 14+) |
+| `DisplayBridge.dmg` | Mac |
 | `displaybridge-host.exe` | Windows |
+| `quest.apk` | Quest |
 
-## Quest setup
+See [REQUIREMENTS.md](REQUIREMENTS.md) before installing.
 
-1. Turn on **Developer Mode** in the Meta Horizon phone app.
-2. Install `adb` (on Mac: `brew install --cask android-platform-tools`).
-3. Connect a USB-C **data** cable and allow USB debugging in the headset.
-4. Install: `adb install -r quest.apk`
-5. Open **DisplayBridge** under **Unknown Sources**.
+## Install
 
-If the install reports a signature mismatch, run `adb uninstall io.github.sayin131.displaybridge` first. This also removes saved computers.
+### Quest
+    adb uninstall io.github.sayin131.displaybridge   # only when updating
+    adb install quest.apk
 
-## Mac
+Open it from **Unknown Sources**. Uninstalling erases saved computers, so pair again afterwards.
 
-1. Open the `.dmg` and drag **DisplayBridge** to **Applications**.
-2. Open it. If blocked, use **System Settings → Privacy & Security → Open Anyway**.
-3. Allow **Screen Recording** and **Accessibility**, then quit and reopen.
-4. Use the menu bar item to choose what each window shows.
+### Mac
+1. Drag DisplayBridge from the `.dmg` to Applications.
+2. Open it. If blocked: System Settings → Privacy & Security → **Open Anyway**.
+3. Allow Screen Recording and Accessibility, then choose **Restart DisplayBridge** from the menu bar icon.
 
-## Windows
+### Windows
+1. Install FFmpeg and platform-tools, then restart the PC:
 
-1. Install FFmpeg 6+, Android platform-tools (both on PATH) and the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
-2. Set the display mode to **Extend**.
-3. Run `displaybridge-host.exe` and answer its questions.
+       winget install --id Gyan.FFmpeg -e
+       winget install --id Google.PlatformTools -e
 
-The app can't create virtual screens. Add more in the driver settings.
+2. Run `displaybridge-host.exe`. It lives in the system tray.
 
-## Wi-Fi
+## Connect
 
-Both devices must be on the same network.
+**USB:** plug in the cable, allow USB debugging in the headset, then **☰ → Connections → Wired (USB)**.
 
-- **Mac:** turn on **Allow Wi-Fi connections** in the menu, then reopen the menu to see the IP and pairing code.
-- **Windows:** answer **y** to the Wi-Fi question to see them.
-- **Quest:** **☰ → Connections → Add computer (Wi-Fi)**.
+**Wi-Fi:** put both devices on one network. Turn on **Allow Wi-Fi connections** on the computer, pick it under **☰ → Connections**, and type the code it shows.
 
-Wi-Fi traffic is **not encrypted**. Use it only on a network you trust.
+Point at the top centre of a window to see **☰**.
 
-## Multiple windows
+## Screens
 
-Choose **☰ → New window**. Your computer asks which screen to show.
+- **Mac:** choose extended or mirror for each window from the menu bar.
+- **Windows:** choose a screen for each window from the tray. An extra (extended) screen needs a Virtual Display Driver.
 
 ## Troubleshooting
 
 | Problem | Try |
 |---|---|
-| `adb devices` shows nothing | Another cable or port |
-| Black window | Check that the computer app is running and permitted |
-| Black bars while mirroring | Resize the window to the screen's shape |
-| Quest app crashes | `adb logcat -d -b crash` |
-| Mac keeps asking for permissions | `tccutil reset ScreenCapture io.github.sayin131.displaybridge.host` and the same for `Accessibility`, then allow again |
+| USB will not connect | Run `adb devices`; the Quest should show `device`. Use a data cable. |
+| Mac asks for permissions again | Check the two signing secrets below, then remove the old entry and allow again. |
+| Black bars | Use an extended display, or set Screen fit to Stretch. |
+| Lag on Wi-Fi | Choose Low or Balanced at 60 fps and keep adaptive bitrate on. |
+| Computer not found | Guest, college and office networks often block discovery. |
+| Windows problems | See `%APPDATA%\DisplayBridge.log` and `DisplayBridge-ffmpeg.log`. |
+
+## Limits
+
+- It is a flat screen. It does not run VR games.
+- Wi-Fi video, sound, input and pairing are **not encrypted**. Use trusted networks only.
+- The apps are not notarized or publisher-signed, so your computer may warn you.
 
 ## Building
 
-Every push to `main` builds all three apps with GitHub Actions and publishes a release.
+Every push to `main` builds all three apps with GitHub Actions. A release is published only if every build passes.
 
-To keep Mac permissions across updates, run `./mac/scripts/make-ci-cert.sh` once and add the two secrets it asks for.
+For stable Mac permissions, run `./mac/scripts/make-ci-cert.sh` once and add the secrets `MAC_CERT_P12` and `MAC_CERT_PASSWORD`.
 
 | Folder | Contents |
 |---|---|
