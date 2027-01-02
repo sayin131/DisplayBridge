@@ -43,6 +43,10 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
         let restart = NSMenuItem(title: "Restart DisplayBridge", action: #selector(relaunch), keyEquivalent: "")
         restart.target = self
         menu.addItem(restart)
+        let auto = NSMenuItem(title: "Open on Quest when plugged in (ADB)", action: #selector(toggleAutolaunch), keyEquivalent: "")
+        auto.target = self
+        auto.state = UserDefaults.standard.bool(forKey: "autolaunch") ? .on : .off
+        menu.addItem(auto)
         menu.addItem(.separator())
         let ours = sessions.map { $0.virtualID }
         for session in sessions where session.slot == 0 || session.isConnected {
@@ -114,6 +118,11 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
+    @objc func toggleAutolaunch() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: "autolaunch"), forKey: "autolaunch")
+    }
+
     @objc func toggleWifi() {
         let on = !UserDefaults.standard.bool(forKey: "wifi")
         UserDefaults.standard.set(on, forKey: "wifi")
@@ -125,10 +134,40 @@ final class ScreenMenu: NSObject, NSMenuDelegate {
     }
 }
 
+func adbPath() -> String? {
+    let paths = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb"]
+    return paths.first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+/// Opens the Quest app when the headset is plugged in (the idea comes from ALVR's wired mode).
+func watchForQuest() {
+    guard let adb = adbPath() else { return }
+    func run(_ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: adb)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+    Thread.detachNewThread {
+        var wasThere = false
+        while true {
+            let there = run(["get-state"])
+            if there, !wasThere, UserDefaults.standard.bool(forKey: "autolaunch") {
+                _ = run(["shell", "am", "start", "-n", "io.github.sayin131.displaybridge/.MainActivity"])
+            }
+            wasThere = there
+            Thread.sleep(forTimeInterval: 3)
+        }
+    }
+}
+
 /// Keeps the USB tunnel to the Quest open, including after the cable is replugged.
 func adbReverse(_ port: Int) {
-    let paths = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb"]
-    guard let adb = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+    guard let adb = adbPath() else { return }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: adb)
     p.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
@@ -156,6 +195,8 @@ case "app":
     }
     let tunnels = { (27183...27198).forEach { adbReverse($0) } }
     tunnels()
+    UsbLink.start()
+    watchForQuest()
     Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in tunnels() }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)

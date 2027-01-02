@@ -146,12 +146,13 @@ class Connection(
         var tryWindows = false
         while (running) {
             try {
-                val s = Socket()
+                val cable = host == "usbnet"
+                val s = if (cable) UsbLink.connect(port) else Socket()
                 s.tcpNoDelay = true
                 val wired = host == "127.0.0.1"
                 windows = wired && tryWindows
                 tryWindows = !tryWindows // alternate Mac and Windows until one answers
-                s.connect(InetSocketAddress(host, if (windows) 7878 else port), 2000)
+                if (!cable) s.connect(InetSocketAddress(host, if (windows) 7878 else port), 2000)
                 s.soTimeout = if (windows) 10000 else 3000 // nothing from the Mac for 3 s → link is dead
                 socket = s
                 val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
@@ -174,7 +175,7 @@ class Connection(
                 }
             } catch (e: IOException) {
                 if (!windows && running) {
-                    val link = if (host == "127.0.0.1") "USB" else "Wi-Fi $host"
+                    val link = when (host) { "127.0.0.1" -> "USB"; "usbnet" -> "cable without ADB"; else -> "Wi-Fi $host" }
                     onStatus("Waiting for the computer ($link, port $port)\n${e.message ?: "connection closed"}")
                 }
                 if (!waitingLogged) Log.i(Protocol.TAG, "waiting for host (${e.message ?: e.javaClass.simpleName})")

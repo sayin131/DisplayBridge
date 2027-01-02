@@ -100,6 +100,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (r - l != or - ol || b - t != ob - ot) scheduleResize()
         }
         setContentView(root)
+        UsbLink.start(this)
         view.holder.addCallback(this)
 
         port = intent.getIntExtra("port", 0).takeIf { it != 0 } ?: freePort() ?: Protocol.DEFAULT_PORT
@@ -162,6 +163,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             list.card(name + mark(entry), if (name in found) "Online · Wi-Fi" else "Not found") {
                 save(name, found[name] ?: ip, key)
             }
+            val cable = "$name|usbnet|$key"
+            list.card("$name by cable" + mark(cable), "USB-C without ADB · Mac only, experimental") { use(cable) }
         }
         found.filterKeys { name -> saved.none { it.split("|")[0] == name } }.forEach { (name, ip) ->
             list.card(name, "New · tap to pair") { hideBarOnly(); pair(name, ip) }
@@ -201,7 +204,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** A saved computer may have a new IP address since last time. */
     private fun refreshAddress() {
         val last = current
-        if (last == "") return
+        if (last == "" || last.split("|")[1] == "usbnet") return
         Thread {
             val (name, ip, key) = last.split("|")
             val now = Discovery.find()[name]
